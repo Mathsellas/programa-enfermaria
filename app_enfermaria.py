@@ -80,6 +80,32 @@ Register-ScheduledTask -TaskName {_aspas(NOME_TAREFA)} -Action $a -Trigger $t -S
     return r.returncode == 0, (r.stderr or "").strip()
 
 
+def avisar_windows(titulo, texto):
+    """Aviso no canto da tela do Windows (só números, nunca nome de paciente: o aviso
+    pode aparecer com a tela bloqueada). Não espera nem trava o programa."""
+    if os.name != "nt":
+        return
+    ps = f"""
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$n = New-Object System.Windows.Forms.NotifyIcon
+$n.Icon = [System.Drawing.SystemIcons]::Information
+$n.BalloonTipTitle = {_aspas(titulo)}
+$n.BalloonTipText = {_aspas(texto)}
+$n.Visible = $true
+$n.ShowBalloonTip(15000)
+Start-Sleep -Seconds 16
+$n.Dispose()
+"""
+    codigo = base64.b64encode(ps.encode("utf-16-le")).decode()
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", codigo],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        pass
+
+
 class SaidaParaFila:
     """Tudo que o programa 'imprime' vai para a janela."""
 
@@ -173,7 +199,8 @@ class App:
         self.bt_bol = ttk.Button(botoes, text="Só boletins SISREG", command=lambda: self.iniciar(True, False))
         self.bt_ex = ttk.Button(botoes, text="Só exames (laboratório e imagem)",
                                 command=lambda: self.iniciar(False, True))
-        for b in (self.bt_tudo, self.bt_bol, self.bt_ex):
+        self.bt_um = ttk.Button(botoes, text="Só um paciente...", command=self.iniciar_um)
+        for b in (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_um):
             b.pack(side="left", padx=(0, 8))
 
         # ---- andamento
@@ -238,6 +265,9 @@ class App:
         self.lbl_censo.configure(text=f"Execução automática das {HORA_AUTOMATICA}.", foreground=COR_OK)
         self.comecar(True, True, len(prog.censo_guardado()[0]) or 1)
 
+    def botoes_trava(self):
+        return (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_um, self.bt_ler, self.bt_senha, self.bt_atualizar)
+
     def iniciar(self, fazer_boletim, fazer_exames):
         if self.rodando:
             return
@@ -246,9 +276,58 @@ class App:
             return
         self.comecar(fazer_boletim, fazer_exames, len(pacientes))
 
-    def comecar(self, fazer_boletim, fazer_exames, quantos):
+    def iniciar_um(self):
+        """Baixa tudo (boletim, laboratório e imagem) de um paciente só, escolhido do censo copiado."""
+        if self.rodando:
+            return
+        pacientes = self.ler_censo()
+        if not pacientes:
+            return
+        escolhido = self.dialogo_um_paciente(pacientes)
+        if escolhido:
+            self.comecar(True, True, 1, so_sisreg=escolhido)
+
+    def dialogo_um_paciente(self, pacientes):
+        janela = self.dialogo_base("Só um paciente")
+        janela.resizable(True, True)
+        resposta = {}
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill="both", expand=True)
+        ttk.Label(quadro, text="Escolha o paciente (baixa boletim, laboratório e imagem só dele):",
+                  style="Passo.TLabel").pack(anchor="w")
+        meio = ttk.Frame(quadro)
+        meio.pack(fill="both", expand=True, pady=10)
+        lista = tk.Listbox(meio, height=min(14, len(pacientes)), width=56, font=("Segoe UI", 10),
+                           activestyle="none", exportselection=False)
+        rolagem = ttk.Scrollbar(meio, command=lista.yview)
+        lista.configure(yscrollcommand=rolagem.set)
+        lista.pack(side="left", fill="both", expand=True)
+        if len(pacientes) > 14:
+            rolagem.pack(side="left", fill="y")
+        ordem = sorted(pacientes, key=lambda p: prog.sem_acento(p["nome"]))
+        for p in ordem:
+            # nascimento junto para separar homônimos
+            lista.insert("end", p["nome"] + (f"   (nasc. {p['nasc']:%d/%m/%Y})" if p.get("nasc") else ""))
+
+        def ok(_=None):
+            sel = lista.curselection()
+            if sel:
+                resposta["r"] = ordem[sel[0]]["sisreg"]
+                janela.destroy()
+
+        lista.bind("<Double-Button-1>", ok)
+        janela.bind("<Return>", ok)
+        linha = ttk.Frame(quadro)
+        linha.pack(fill="x")
+        ttk.Button(linha, text="Baixar deste paciente", style="Principal.TButton", command=ok).pack(side="right")
+        ttk.Button(linha, text="Cancelar", command=janela.destroy).pack(side="right", padx=8)
+        lista.focus_set()
+        self.root.wait_window(janela)
+        return resposta.get("r")
+
+    def comecar(self, fazer_boletim, fazer_exames, quantos, so_sisreg=None):
         self.rodando = True
-        for b in (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_ler, self.bt_senha, self.bt_atualizar):
+        for b in self.botoes_trava():
             b.state(["disabled"])
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
@@ -256,16 +335,16 @@ class App:
         self.barra.configure(value=0, maximum=quantos)
         self.lbl_status.configure(text="Entrando nos sistemas...", foreground="")
         texto = self.texto_censo
-        threading.Thread(target=self.trabalho, args=(fazer_boletim, fazer_exames, texto),
+        threading.Thread(target=self.trabalho, args=(fazer_boletim, fazer_exames, texto, so_sisreg),
                          daemon=True).start()
 
-    def trabalho(self, fazer_boletim, fazer_exames, texto):
+    def trabalho(self, fazer_boletim, fazer_exames, texto, so_sisreg=None):
         resumo = None
         try:
             resumo = prog.executar(fazer_boletim, fazer_exames, texto_censo=texto,
                                    perguntar=self.perguntar_da_tarefa,
                                    escolher=self.escolher_da_tarefa, abrir_pasta=False,
-                                   automatico=self.automatico,
+                                   automatico=self.automatico, so_sisreg=so_sisreg,
                                    andamento=lambda k, t, txt: self.fila.put(("progresso", k, t, txt)))
         except prog.JaRodando as e:
             print(f"\n{e}")
@@ -325,6 +404,8 @@ class App:
                 tag = ("titulo",)
                 self.barra.configure(maximum=int(m.group(2)), value=int(m.group(1)) - 1)
                 self.lbl_status.configure(text=f"Paciente {m.group(1)} de {m.group(2)}: {m.group(3).strip()}")
+            elif re.match(r"\s*NOVO\b", linha):
+                tag = ("ok",)
             elif re.search(r"FALH|ERRO|não consegui|não abri", linha, re.I):
                 tag = ("erro",)
             elif re.search(r"DEVOLVIDO|SEM LAUDO|SEM RESULTADO|sem resultado|sem laudo|CONFERIR|"
@@ -332,7 +413,7 @@ class App:
                 tag = ("aviso",)
             elif re.search(r"\bsalv[oa]s?\b|prontos?:", linha, re.I):
                 tag = ("ok",)
-            elif linha.startswith("====") or "RESUMO" in linha:
+            elif linha.startswith("====") or "RESUMO" in linha or "MUDOU HOJE" in linha:
                 tag = ("titulo",)
             self.log.insert("end", linha, tag)
         self.log.see("end")
@@ -340,12 +421,15 @@ class App:
 
     def terminar(self, resumo):
         self.rodando = False
-        for b in (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_ler, self.bt_senha, self.bt_atualizar):
+        for b in self.botoes_trava():
             b.state(["!disabled"])
         self.barra.configure(value=self.barra["maximum"])
         if resumo is None:
             self.lbl_status.configure(text="Não terminou. Veja o registro abaixo.", foreground=COR_ERRO)
             self.root.title("Enfermaria UPA: não terminou, veja o registro")
+            if self.automatico:
+                avisar_windows("Enfermaria UPA", f"A rodada das {HORA_AUTOMATICA} não terminou. "
+                                                 "Abra o programa e veja o registro.")
             return
         partes = [f"{resumo['boletins']} boletim(ns)", f"{resumo['exames']} laudo(s) de laboratório",
                   f"{resumo['imagens']} exame(s) de imagem"]
@@ -355,8 +439,15 @@ class App:
         texto = f"Pronto às {datetime.now():%H:%M}: " + ", ".join(partes) + "."
         if falhas:
             texto += f" {falhas} falha(s), veja o resumo abaixo."
+        if resumo.get("novidades"):
+            texto += f" {resumo['novidades']} novidade(s) nesta rodada."
         self.lbl_status.configure(text=texto, foreground=COR_ERRO if falhas else COR_OK)
         self.root.title(f"Enfermaria UPA: pronto às {datetime.now():%H:%M}")
+        if self.automatico:
+            aviso = (f"{resumo['boletins']} boletim(ns), {resumo['exames']} laudo(s) de laboratório, "
+                     f"{resumo['imagens']} de imagem. {resumo.get('novidades', 0)} novidade(s), "
+                     f"{falhas} falha(s).")
+            avisar_windows(f"Enfermaria UPA: rodada das {HORA_AUTOMATICA} terminou", aviso)
 
     # ------------------------------------------------------------ diálogos
     def dialogo_base(self, titulo):

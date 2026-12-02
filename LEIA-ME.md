@@ -25,9 +25,10 @@ Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO
 5. Clique em um dos botões:
    - **Baixar tudo**: boletins e exames;
    - **Só boletins SISREG**;
-   - **Só exames (laboratório e imagem)**.
+   - **Só exames (laboratório e imagem)**;
+   - **Só um paciente...**: abre a lista do censo, você escolhe um paciente (o nascimento aparece ao lado, para separar homônimos) e ele baixa boletim, laboratório e imagem só dele. Bom para quem acabou de chegar ou quando o laboratório acabou de liberar algo. Esse modo nunca apaga pasta de ninguém.
 6. Na primeira vez abre uma caixinha pedindo usuário e senha de cada sistema. Com **Guardar neste computador** marcado, a senha fica no **Gerenciador de Credenciais do Windows**, só neste computador. **Pular este sistema** deixa aquele site de fora naquele dia.
-7. A barra mostra em qual paciente ele está, e o quadro mostra o que foi salvo (verde), o que precisa de atenção (laranja) e o que falhou (vermelho). No fim aparece o resumo.
+7. A barra mostra em qual paciente ele está, e o quadro mostra o que foi salvo (verde), o que precisa de atenção (laranja) e o que falhou (vermelho). No fim aparece **O QUE MUDOU HOJE** e depois o resumo.
 8. Se houver exame com mais de 5 dias, abre uma caixinha com a lista para você marcar quais quer baixar.
 9. **Abrir pasta dos pacientes** abre a pasta com os PDFs. **Trocar senha** serve para quando mudar a senha de algum sistema.
 
@@ -45,6 +46,18 @@ O `instalar.bat` deixa o programa marcado para rodar sozinho **todo dia às 12:0
 - Na execução automática ele não pergunta nada: exame com mais de 5 dias fica listado para você escolher na próxima vez que rodar pela janela.
 - Para ligar ou desligar, use a caixinha **Rodar sozinho todo dia às 12:00**, embaixo na janela.
 - Se você estiver rodando pela janela na hora, a execução do meio-dia não começa outra por cima.
+- Quando termina, aparece um **aviso do Windows** no canto da tela com os números (boletins, laudos, novidades e falhas). O aviso não mostra nome de paciente, porque pode aparecer com a tela bloqueada.
+
+## O que mudou hoje
+
+No fim de cada rodada, antes do resumo, aparece a lista **O QUE MUDOU HOJE**, por paciente e com a hora:
+
+- paciente que **entrou** na lista de pendentes;
+- boletim que **mudou de situação** no SISREG (por exemplo, de PENDENTE para DEVOLVIDA);
+- **resultado novo** ou **mais exames liberados** no laboratório;
+- exame de imagem que **ganhou laudo**.
+
+A lista junta todas as rodadas do dia (fica em `Pacientes UPA\_novidades.json`, que recomeça a cada dia).
 
 ## Pode rodar várias vezes no mesmo dia
 
@@ -92,7 +105,9 @@ Os arquivos ficam como `LAB dd-mm-aaaa nº do pedido.pdf` (no Lab. Municipal o n
 
 ## Limpeza das pastas
 
-Quando um paciente fica **mais de 3 dias seguidos fora da lista de pendentes**, a pasta dele vai para a **Lixeira** do Windows. Se precisar, dá pra recuperar de lá. A contagem fica em `Pacientes UPA\_controle.json`.
+Quando um paciente está há **2 dias fora da lista de pendentes**, a pasta dele é **apagada de vez** (não vai para a Lixeira). Exemplo: visto pela última vez na segunda, a pasta é apagada na rodada de quarta. Se ele voltar para a lista, os documentos são baixados de novo. A contagem fica em `Pacientes UPA\_controle.json`.
+
+As **imagens de erro** em `Pacientes UPA\_erros` com mais de **7 dias** também são apagadas sozinhas.
 
 ## Atualizar o programa (sem baixar tudo de novo)
 
@@ -110,7 +125,7 @@ A versão instalada aparece no canto de cima da janela.
 ## Se algo der errado
 
 - **Mudou alguma senha:** na janela, clique em **Trocar senha** e escolha o sistema.
-- **Algum paciente FALHOU:** em `Pacientes UPA\_erros` ficam imagens da tela na hora da falha e um `_diagnostico.txt` (este só com nomes de menu e endereços, sem dados de paciente). Olhe e **apague as imagens depois**, porque elas têm dados de paciente.
+- **Algum paciente FALHOU:** em `Pacientes UPA\_erros` ficam imagens da tela na hora da falha e um `_diagnostico.txt` (este só com nomes de menu e endereços, sem dados de paciente). Olhe e **apague as imagens depois**, porque elas têm dados de paciente (de qualquer jeito, elas são apagadas sozinhas depois de 7 dias).
 - **A execução do meio-dia não rodou:** confira se a caixinha "Rodar sozinho todo dia às 12:00" está marcada e se o computador estava com o seu usuário aberto. Se ela não deixar marcar, rode o `instalar.bat` de novo.
 - **"Não achei pacientes":** faltou copiar o censo (passo 2). Também dá pra escrever um `lista.txt` na pasta do programa, uma linha por paciente: `NÚMERO NOME DO PACIENTE DD/MM/AAAA`.
 

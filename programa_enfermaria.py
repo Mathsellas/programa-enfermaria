@@ -31,6 +31,8 @@ import io
 import json
 import os
 import re
+import shutil
+import stat
 import sys
 import threading
 import unicodedata
@@ -39,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.02.4"              # sobe a cada atualização publicada
+VERSAO = "2026.12.02.5"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -51,7 +53,8 @@ PASTA_BASE = Path(os.environ.get(
 TEMPO_LIMITE_MS = 45_000          # SISREG costuma ser lento
 DIAS_AUTOMATICO = 5               # exame com até 5 dias: baixa sozinho
 QUANTOS_EXAMES = 3                # últimos 3 pedidos
-DIAS_FORA_PARA_APAGAR = 3         # pasta vai para a Lixeira depois disso
+DIAS_FORA_PARA_APAGAR = 2         # pasta do paciente é apagada de vez depois de 2 dias fora do censo
+DIAS_IMAGENS_DE_ERRO = 7          # imagens de tela em _erros são apagadas depois disso
 HORAS_CENSO_SALVO = 36            # execução automática usa o último censo lido se for desta idade
 HORAS_TRAVA = 3                   # trava de "já está rodando" vencida depois disso
 PARTICULAS = {"DA", "DE", "DO", "DAS", "DOS", "E", "D"}
@@ -221,6 +224,8 @@ class Pastas:
                 tmp.unlink()
             except OSError:
                 pass
+        if sis not in self.dados and self.dados:
+            novidade(nome_curto(pac["nome"]), "entrou na lista de pendentes")
         reg = self.dados.get(sis, {})  # guarda o que já foi baixado (boletim do dia, exames)
         reg.update({"pasta": nome_pasta, "visto": date.today().isoformat(), "nasc": nasc})
         self.dados[sis] = reg
@@ -235,26 +240,94 @@ class Pastas:
             os.replace(tmp, self.arq)
 
     def limpar_antigas(self):
-        """Manda para a Lixeira as pastas de quem está há mais de 3 dias fora da lista."""
+        """Apaga de vez as pastas de quem está há DIAS_FORA_PARA_APAGAR dias ou mais fora da lista."""
         hoje, removidas = date.today(), []
-        em_uso = {v["pasta"] for v in self.dados.values()
-                  if (hoje - date.fromisoformat(v["visto"])).days <= DIAS_FORA_PARA_APAGAR}
+
+        def fora(v):
+            try:
+                return (hoje - date.fromisoformat(v["visto"])).days >= DIAS_FORA_PARA_APAGAR
+            except Exception:
+                return False
+
+        em_uso = {v.get("pasta") for v in self.dados.values() if not fora(v)}
         for sis, v in list(self.dados.items()):
-            if (hoje - date.fromisoformat(v["visto"])).days <= DIAS_FORA_PARA_APAGAR:
+            if not fora(v):
                 continue
             del self.dados[sis]
-            pasta = self.base / v["pasta"]
-            if v["pasta"] in em_uso or not pasta.exists():
+            nome = v.get("pasta") or ""
+            pasta = self.base / nome
+            # só pasta de paciente, direto dentro de Pacientes UPA (nunca _erros, nunca a própria base)
+            if (not nome or nome in em_uso or re.search(r"[\\/:]|^\.|^_", nome)
+                    or pasta.resolve().parent != self.base.resolve() or not pasta.is_dir()):
                 continue
             try:
-                from send2trash import send2trash
-                send2trash(str(pasta))
-                removidas.append(v["pasta"])
-            except Exception as e:
-                print(f"  Não consegui mandar {v['pasta']} para a Lixeira: {e}")
-                self.dados[sis] = v
+                apagar_de_vez(pasta)
+                removidas.append(nome)
+            except OSError as e:
+                print(f"  Não consegui apagar a pasta {nome} (algum arquivo aberto?): {e}")
+                self.dados[sis] = v  # tenta de novo na próxima vez
         self.salvar()
         return removidas
+
+
+def apagar_de_vez(caminho):
+    """Apaga a pasta e tudo dentro (sem passar pela Lixeira). Tira o "somente leitura" se precisar."""
+    def forcar(funcao, alvo, *_):
+        os.chmod(alvo, stat.S_IWRITE)
+        funcao(alvo)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(caminho, onexc=forcar)
+    else:
+        shutil.rmtree(caminho, onerror=forcar)
+
+
+def limpar_erros(pasta_erros, dias=DIAS_IMAGENS_DE_ERRO):
+    """Apaga de vez as imagens de tela (e diagnósticos) de _erros com mais de `dias` dias."""
+    if not pasta_erros.is_dir():
+        return 0
+    limite = datetime.now().timestamp() - dias * 86400
+    apagados = 0
+    for arq in pasta_erros.iterdir():
+        try:
+            if arq.is_file() and arq.stat().st_mtime < limite:
+                arq.unlink()
+                apagados += 1
+        except OSError:
+            pass
+    return apagados
+
+
+# ============================================================ O QUE MUDOU HOJE
+ARQ_NOVIDADES = "_novidades.json"
+_novidades = []                  # desta execução: (hora, paciente, texto)
+_trava_novidades = threading.Lock()
+
+
+def novidade(paciente, texto):
+    with _trava_novidades:
+        _novidades.append((datetime.now().strftime("%H:%M"), paciente, texto))
+
+
+def novidades_do_dia():
+    """Junta as novidades desta execução com as das execuções anteriores de hoje
+    (guardadas só neste computador, em _novidades.json, que recomeça a cada dia)."""
+    arq = PASTA_BASE / ARQ_NOVIDADES
+    hoje = date.today().isoformat()
+    try:
+        dados = json.loads(arq.read_text(encoding="utf-8"))
+        itens = [tuple(x) for x in dados.get("itens", [])] if dados.get("dia") == hoje else []
+    except Exception:
+        itens = []
+    with _trava_novidades:
+        itens += _novidades
+        _novidades.clear()
+    try:
+        tmp = arq.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"dia": hoje, "itens": itens}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, arq)
+    except OSError:
+        pass
+    return itens
 
 
 # ============================================================ CREDENCIAIS
@@ -1509,6 +1582,9 @@ def etapa_exames(labs, pac, pasta, reg=None):
                 if salvos:
                     res["exames"] += len(salvos)
                     extra = f", só {parcial.group(1)} de {parcial.group(2)} exames liberados" if parcial else ""
+                    o_que = "mais exames liberados" if ped.get("anterior") else "resultado novo"
+                    novidade(rotulo, f"laboratório: {o_que} no pedido de {quando}"
+                                     + (f" ({parcial.group(1)} de {parcial.group(2)} liberados)" if parcial else ""))
                     print(f"    exames: pedido de {quando} salvo ({len(salvos)} laudo(s){extra})")
                     if parcial:
                         res["aguardando"].append(f"{rotulo} ({quando}: {parcial.group(1)} de "
@@ -2205,6 +2281,7 @@ def etapa_imagens(fontes, pac, pasta):
                 com_nova_tentativa(fonte, lambda: fonte.baixar(pac, pasta, ex))
                 res["imagens"] += 1
                 print(f"    imagem: {quando} salva")
+                novidade(rotulo, f"imagem: {quando} com laudo")
             except Exception as e:
                 msg = str(e).splitlines()[0][:150]
                 if ex["laudado"] is None:
@@ -2448,6 +2525,11 @@ def tarefa_boletim(sis, pac, pasta, reg, pastas, pasta_erros, n):
     for tentativa in (1, 2):
         try:
             situacao, linha = sis.pesquisar(pac["sisreg"])
+            if situacao is not None:
+                with TRAVA_DADOS:
+                    antes, reg["situacao"] = reg.get("situacao"), situacao
+                if antes and antes != situacao:
+                    novidade(rotulo, f"boletim mudou de {antes} para {situacao}")
             if situacao is None:
                 res["falhas"].append((rotulo, "boletim não encontrado no SISREG"))
                 print("    boletim: NÃO ENCONTRADO")
@@ -2716,20 +2798,21 @@ class Trava:
 
 
 def executar(fazer_boletim, fazer_exames, texto_censo=None, perguntar=None, escolher=None,
-             abrir_pasta=True, automatico=False, andamento=None):
+             abrir_pasta=True, automatico=False, andamento=None, so_sisreg=None):
     """Roda tudo. A janela (app_enfermaria.py) passa perguntar/escolher próprios;
     no console são usados input() e getpass. automatico=True (meio-dia): não pergunta
-    nada, usa só senhas guardadas e o último censo lido. Devolve o resumo."""
+    nada, usa só senhas guardadas e o último censo lido. so_sisreg: roda só esse paciente
+    (e não apaga pasta de ninguém). Devolve o resumo."""
     if automatico:
         perguntar = lambda sistema: None  # noqa: E731
         escolher = lambda itens: None  # noqa: E731
     with Trava():
         return _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher,
-                         abrir_pasta, automatico, andamento)
+                         abrir_pasta, automatico, andamento, so_sisreg)
 
 
 def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abrir_pasta, automatico,
-              andamento=None):
+              andamento=None, so_sisreg=None):
     escolher = escolher or escolher_no_console
     pacientes, origem = carregar_pacientes(texto_censo, usar_guardado=automatico)
     if not pacientes:
@@ -2737,10 +2820,20 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
               "Abra a planilha do censo, aba CENSO, aperte Ctrl+A e Ctrl+C e rode de novo.\n"
               "(ou escreva em lista.txt uma linha por paciente: NÚMERO NOME DD/MM/AAAA)")
         return
-    print(f"{len(pacientes)} paciente(s) pendente(s) encontrados ({origem}).")
+    if so_sisreg:
+        pacientes = [p for p in pacientes if p["sisreg"] == so_sisreg]
+        if not pacientes:
+            print("Esse paciente não está mais no censo copiado.")
+            return
+        print(f"Só um paciente: {nome_curto(pacientes[0]['nome'])}.")
+    else:
+        print(f"{len(pacientes)} paciente(s) pendente(s) encontrados ({origem}).")
 
+    with _trava_novidades:
+        _novidades.clear()
     pastas = Pastas(PASTA_BASE)
     pasta_erros = PASTA_BASE / "_erros"
+    erros_apagados = limpar_erros(pasta_erros)
     cred = {}
     for servico, nome in SISTEMAS:
         if (servico == SERVICO_SISREG and fazer_boletim) or (servico != SERVICO_SISREG and fazer_exames):
@@ -2787,8 +2880,17 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
         except Exception as e:
             resumo["falhas"].append((nome_curto(pac["nome"]), f"pacote CRUE: {str(e).splitlines()[0][:150]}"))
 
-    removidas = pastas.limpar_antigas()
+    removidas = [] if so_sisreg else pastas.limpar_antigas()
+    with _trava_novidades:
+        resumo["novidades"] = len(_novidades)  # só desta execução
+    hoje_mudou = novidades_do_dia()
 
+    print("\n=========== O QUE MUDOU HOJE ===========")
+    if hoje_mudou:
+        for hora, quem, texto in sorted(hoje_mudou, key=lambda x: (x[1], x[0])):  # por paciente
+            print(f"  NOVO  {hora}  {quem}: {texto}")
+    else:
+        print("  nada novo hoje até agora")
     print("\n================ RESUMO ================")
     if fazer_boletim:
         print(f"Boletins salvos: {resumo['boletins']}   Já baixados hoje: {resumo['boletins_antes']}"
@@ -2810,8 +2912,9 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
     for r, motivo in resumo["falhas"]:
         print(f"  FALHA       {r}: {motivo}")
     if removidas:
-        print(f"Pastas enviadas para a Lixeira (mais de {DIAS_FORA_PARA_APAGAR} dias fora do censo): "
-              + ", ".join(removidas))
+        print(f"Pastas apagadas ({DIAS_FORA_PARA_APAGAR} dias ou mais fora do censo): " + ", ".join(removidas))
+    if erros_apagados:
+        print(f"Imagens de erro com mais de {DIAS_IMAGENS_DE_ERRO} dias apagadas: {erros_apagados}")
     print(f"\nPasta: {PASTA_BASE}")
     if resumo["falhas"]:
         print(f"As imagens em {pasta_erros} mostram a tela na hora da falha. "
