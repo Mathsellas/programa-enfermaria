@@ -37,7 +37,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.02"              # sobe a cada atualização publicada
+VERSAO = "2026.12.02.1"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -321,7 +321,7 @@ class Sisreg:
         if self.na_tela_de_login():
             raise RuntimeError(
                 "O SISREG não aceitou o login. Confira usuário e senha "
-                "(rode trocar-senha.bat se a senha mudou).")
+                "(se a senha mudou, use Trocar senha na janela).")
 
     JS_MENU = r"""(clicar) => {
         const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -541,6 +541,59 @@ JS_SITUACAO_LABOR = r"""() => {
 }"""
 
 
+# Estrutura da tela para diagnóstico: só nomes de elementos, classes, títulos e rótulos de
+# botões/colunas, com números trocados por #. Não pega texto de paciente.
+JS_ESTRUTURA = r"""(raiz) => {
+    const el = raiz || document.body;
+    const limpa = s => (s || '').replace(/\d/g, '#').replace(/\s+/g, ' ').trim().slice(0, 70);
+    const attrs = ['title', 'data-original-title', 'data-bs-original-title', 'aria-label', 'mattooltip',
+                   'class', 'href', 'role', 'type', 'target'];
+    const sel = 'button, a, i, img, svg, mat-icon, [title], [data-original-title], [data-bs-original-title],' +
+                ' [aria-label], [role=button], [onclick], th, label, iframe, embed, object, .modal, [class*=modal]';
+    const out = [];
+    el.querySelectorAll(sel).forEach(e => {
+        if (out.length >= 250) return;
+        const a = attrs.map(n => e.getAttribute(n) ? `${n}="${limpa(e.getAttribute(n))}"` : '').filter(Boolean);
+        if (e.hasAttribute('onclick')) a.push('onclick');
+        const tag = e.tagName.toLowerCase();
+        const rotulo = ['th', 'label', 'button'].includes(tag) ? ` texto="${limpa(e.innerText)}"` : '';
+        const vis = e.offsetParent === null && tag !== 'iframe' ? ' (escondido)' : '';
+        out.push(`${tag} ${a.join(' ')}${rotulo}${vis}`);
+    });
+    return out;
+}"""
+
+
+def clicar_firme(alvo, tempo=10_000):
+    """Clique normal; se algo estiver por cima ou o elemento não "parecer" clicável,
+    tenta forçar e, por último, dispara o clique direto no elemento."""
+    try:
+        alvo.click(timeout=tempo)
+        return
+    except Exception:
+        pass
+    try:
+        alvo.click(timeout=3000, force=True)
+        return
+    except Exception:
+        pass
+    alvo.dispatch_event("click", timeout=3000)
+
+
+def diagnostico_tela(pasta_erros, nome, pagina, raiz=None, extra=""):
+    """Grava em _erros/_diagnostico <nome>.txt a estrutura da tela (sem dados de paciente)."""
+    if not pasta_erros:
+        return
+    try:
+        pasta_erros.mkdir(parents=True, exist_ok=True)
+        itens = pagina.evaluate(JS_ESTRUTURA, raiz.element_handle(timeout=3000) if raiz else None)
+        url = re.sub(r"\d", "#", pagina.url.split("?")[0])
+        texto = f"versão {VERSAO}\nendereço: {url}\n{extra}\n\n" + "\n".join(itens)
+        (pasta_erros / f"_diagnostico {nome}.txt").write_text(texto, encoding="utf-8")
+    except Exception:
+        pass
+
+
 def parecido(a, b):
     return difflib.SequenceMatcher(None, sem_acento(a), sem_acento(b)).ratio()
 
@@ -558,6 +611,9 @@ class LaborClinico:
         self.usuario = usuario
         self.senha = senha
         self.termo_atual = None
+        self.det = self.page          # página onde está aberto o pedido (pode ser outra aba)
+        self.pasta_erros = None
+        self.diag_feito = False
 
     # ---------------------------------------------------------------- login
     def na_tela_de_login(self):
@@ -600,7 +656,7 @@ class LaborClinico:
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(1500)
         if self.na_tela_de_login():
-            raise RuntimeError("o Labor Clínico não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+            raise RuntimeError("o Labor Clínico não aceitou o login (se a senha mudou, use Trocar senha na janela)")
         self.fechar_aviso()
 
     # ---------------------------------------------------------------- pesquisa
@@ -713,18 +769,50 @@ class LaborClinico:
         alvo = [c for c in dados if c["pedido"] == pedido]
         if not alvo:
             raise RuntimeError("pedido não apareceu na lista")
-        p.locator(f"[data-pwcard='{alvo[0]['i']}']").click()
-        p.wait_for_load_state("domcontentloaded")
+        novas = []
+
+        def nova_aba(pg):
+            novas.append(pg)
+
+        self.ctx.on("page", nova_aba)
+        url_antes = p.url
+        mudou = False
+        sinal = re.compile(r"DETALHES DO PEDIDO|Resultados dispon|Laudo\s+Principal|\bLiberad|\bAguardando", re.I)
         try:
-            p.get_by_text(re.compile(r"DETALHES DO PEDIDO|Resultados dispon", re.I)).first.wait_for(
-                timeout=TEMPO_LIMITE_MS)
+            clicar_firme(p.locator(f"[data-pwcard='{alvo[0]['i']}']"))
+            for _ in range(80):  # até 20 s
+                p.wait_for_timeout(250)
+                abertas = [pg for pg in novas if not pg.is_closed()]
+                if abertas:  # o pedido abriu em outra aba
+                    self.det = abertas[-1]
+                    self.det.wait_for_load_state("domcontentloaded")
+                    mudou = True
+                    break
+                if p.url != url_antes or not p.locator("[data-pwcard]").count():
+                    self.det, mudou = p, True
+                    if sinal.search(p.evaluate("() => document.body.innerText") or ""):
+                        break
+        finally:
+            self.ctx.remove_listener("page", nova_aba)
+        try:
+            if not mudou:
+                raise RuntimeError("o clique no cartão não abriu nada")
+            self.det.get_by_text(sinal).first.wait_for(timeout=15_000)
         except Exception:
-            raise RuntimeError("a tela do pedido não abriu")
+            if not self.diag_feito:
+                self.diag_feito = True
+                cartao = None if mudou else p.locator(f"[data-pwcard='{alvo[0]['i']}']")
+                diagnostico_tela(self.pasta_erros, "Labor Clinico pedido", self.det, raiz=cartao,
+                                 extra=f"a tela mudou: {mudou}; abriu outra aba: {self.det is not p}; "
+                                       f"mudou endereço: {p.url != url_antes}")
+            if mudou:
+                self.voltar_lista()
+            raise RuntimeError("a tela do pedido não abriu (diagnóstico gravado em _erros)")
 
     def baixar_laudos(self, destino_base, pedido):
         """Na tela do pedido, baixa cada 'Laudo' e substitui as versões anteriores
         deste pedido. Devolve (salvos, quantos_falharam)."""
-        p = self.page
+        p = self.det
         p.wait_for_timeout(800)
         laudos = p.get_by_text(re.compile(r"^\s*Laudo", re.I))
         novos, falhas = {}, 0
@@ -743,7 +831,7 @@ class LaborClinico:
 
     def capturar_pdf(self, alvo):
         """Clica no laudo e pega o PDF, venha ele em aba nova, download ou na mesma aba."""
-        p, ctx = self.page, self.ctx
+        p, ctx = self.det, self.ctx
         novas, downloads = [], []
 
         def ao_baixar(d):
@@ -797,6 +885,13 @@ class LaborClinico:
                     pass
 
     def voltar_lista(self):
+        if self.det is not self.page:  # o pedido estava em outra aba: só fecha
+            try:
+                self.det.close()
+            except Exception:
+                pass
+            self.det = self.page
+            return
         p = self.page
         try:
             p.go_back(wait_until="domcontentloaded")
@@ -820,7 +915,7 @@ class LaborClinico:
     def situacao(self):
         """Na tela do pedido: "COMPLETO n", "PARCIAL liberados/total" ou "" (não deu para ler)."""
         try:
-            liberados, aguardando = self.page.evaluate(JS_SITUACAO_LABOR)
+            liberados, aguardando = self.det.evaluate(JS_SITUACAO_LABOR)
         except Exception:
             return "", 0
         if not liberados and not aguardando:
@@ -853,11 +948,22 @@ JS_LINHAS_RESULTNET = r"""() => {
         const textos = tds.map(td => (td.innerText || '').replace(/\s+/g, ' ').trim());
         const quando = textos.find(t => /^\d{2}\/\d{2}\/\d{4}/.test(t));
         const atend = textos.find(t => /^[A-Z]{1,5}-\d{4}-\d+$/.test(t));
-        const nome = textos.filter(t => /[A-Za-zÀ-ú]{2,}/.test(t) && !/\d/.test(t))
-                           .sort((a, b) => b.length - a.length)[0];
+        // nome: a coluna "Nome"/"Paciente"; sem cabeçalho, o maior texto só de letras com mais de uma palavra
+        const cabs = [...(tr.closest('table').querySelectorAll('thead th, thead td'))]
+                         .map(th => (th.innerText || '').trim());
+        const iNome = cabs.length === tds.length ? cabs.findIndex(t => /^(nome|paciente)/i.test(t)) : -1;
+        const nome = (iNome >= 0 ? textos[iNome] : null) ||
+            textos.filter(t => /^[A-Za-zÀ-ú'´`.\- ]+$/.test(t) && /[A-Za-zÀ-ú]{2,}\s+[A-Za-zÀ-ú]{2,}/.test(t))
+                  .sort((a, b) => b.length - a.length)[0];
         if (!quando || !atend || !nome) return;
         tr.setAttribute('data-pwrow', atend);
-        linhas.push({atend, quando, nome, status: textos[textos.length - 2] || ''});
+        // status: a coluna com cabeçalho "Status"/"Situação"; sem cabeçalho, o texto que parece status
+        const ths = [...(tr.closest('table').querySelectorAll('thead th, thead td'))]
+                        .map(th => (th.innerText || '').trim());
+        const iStatus = ths.findIndex(t => /^(status|situa)/i.test(t));
+        const status = (iStatus >= 0 && ths.length === tds.length ? textos[iStatus] : null) ??
+            (textos.find(t => t.length < 40 && /dispon|parcia|liberad|conclu|finaliz|impress|aguard|pendent|colet|andamento|process|an[aá]lise|triagem|recebid/i.test(t)) || '');
+        linhas.push({atend, quando, nome, status});
     });
     return linhas;
 }"""
@@ -882,6 +988,8 @@ class ResultNet:
         self.senha = senha
         self.preparado = False
         self.fontes_antes = set()
+        self.pasta_erros = None
+        self.diag_feito = False
 
     def na_tela_de_login(self):
         return self.page.locator("input[type=password]").count() > 0
@@ -904,7 +1012,7 @@ class ResultNet:
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(1500)
         if self.na_tela_de_login():
-            raise RuntimeError("o Lab. Municipal não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+            raise RuntimeError("o Lab. Municipal não aceitou o login (se a senha mudou, use Trocar senha na janela)")
 
     def escolher_opcao(self, select, preferencias):
         """Escolhe no <select> a primeira opção cujo texto bate com uma das preferências."""
@@ -1013,20 +1121,55 @@ class ResultNet:
         linha = p.locator(f"tr[data-pwrow='{ped['pedido']}']")
         if not linha.count():
             raise RuntimeError("atendimento não apareceu na pesquisa")
-        ultima = linha.locator(":scope > td").last
-        imprimir = ultima.locator("[title*='Visualiza' i], [data-original-title*='Visualiza' i], "
-                                  "[title*='Impress' i], [data-original-title*='Impress' i]")
-        alvo = imprimir.first if imprimir.count() else ultima.locator("button, a").first
+        alvo = self.botao_laudo(linha)
         self.fontes_antes = set(fontes_embutidas(p))
-        alvo.click()
+        clicar_firme(alvo)
         try:
-            p.get_by_text(re.compile(r"Laudo do atendimento", re.I)).first.wait_for(timeout=TEMPO_LIMITE_MS)
+            p.get_by_text(re.compile(r"Laudo do atendimento|Visualiza\S* .{0,5}Impress", re.I)).first.wait_for(
+                timeout=20_000)
         except Exception:
-            raise RuntimeError("a janela do laudo não abriu")
+            self.diagnostico(linha, "a janela do laudo não abriu depois do clique")
+            raise RuntimeError("a janela do laudo não abriu (diagnóstico gravado em _erros)")
         p.wait_for_timeout(1500)
         texto = p.evaluate("() => document.body.innerText")
         m = re.search(r"nascimento:?\s*(\d{2}/\d{2}/\d{4})", texto, re.I)
-        return ultima, (ler_data(m.group(1)) if m else None)
+        return linha, (ler_data(m.group(1)) if m else None)
+
+    SELETOR_LAUDO = ("[title*='Visualiza' i], [data-original-title*='Visualiza' i], [data-bs-original-title*='Visualiza' i], "
+                     "[title*='Impress' i], [data-original-title*='Impress' i], [data-bs-original-title*='Impress' i], "
+                     "[aria-label*='Impress' i], [aria-label*='Visualiza' i], [mattooltip*='Impress' i], "
+                     ".fa-print, .glyphicon-print, [class*='print' i], [class*='impress' i], "
+                     "mat-icon:text-is('print'), i:text-is('print')")
+
+    def botao_laudo(self, linha):
+        """O ícone da impressora ("Visualização / Impressão do Laudo") em qualquer coluna da linha."""
+        cands = linha.locator(self.SELETOR_LAUDO)
+        for k in range(cands.count()):
+            if cands.nth(k).is_visible():
+                return cands.nth(k)
+        # pode estar dentro de um menu de ações fechado: abre e procura de novo
+        menu = linha.locator(".dropdown-toggle, [data-toggle='dropdown'], [data-bs-toggle='dropdown'], "
+                             "[aria-haspopup='true'], [aria-haspopup='menu']")
+        if menu.count():
+            try:
+                clicar_firme(menu.first, tempo=5000)
+                self.page.wait_for_timeout(500)
+            except Exception:
+                pass
+            todas = self.page.locator(self.SELETOR_LAUDO)
+            for k in range(todas.count()):
+                if todas.nth(k).is_visible():
+                    return todas.nth(k)
+        if cands.count():
+            return cands.first  # escondido: clicar_firme tenta mesmo assim
+        self.diagnostico(linha, "não achei o ícone da impressora na linha")
+        raise RuntimeError("não achei o ícone da impressora na linha (diagnóstico gravado em _erros)")
+
+    def diagnostico(self, linha, motivo):
+        if self.diag_feito:
+            return
+        self.diag_feito = True
+        diagnostico_tela(self.pasta_erros, "Lab Municipal linha", self.page, raiz=linha, extra=motivo)
 
     def confirmar(self, pac, ped):
         """Confere a data de nascimento no laudo, sem baixar (para pedidos antigos)."""
@@ -1040,7 +1183,7 @@ class ResultNet:
 
     def baixar_pedido(self, pac, pasta, ped):
         p = self.page
-        ultima, nasc = self.abrir_laudo(ped)
+        linha, nasc = self.abrir_laudo(ped)
         try:
             if nasc and pac.get("nasc") and nasc != pac["nasc"]:
                 raise OutroPaciente()
@@ -1054,11 +1197,12 @@ class ResultNet:
             self.fechar_laudo()
         if not dados:
             # plano B: botão de download da linha
-            baixar = ultima.locator("[title*='Download' i], [data-original-title*='Download' i], "
-                                    "[title*='Baixar' i], [data-original-title*='Baixar' i]")
-            botao = baixar.first if baixar.count() else ultima.locator("button, a").nth(1)
+            baixar = linha.locator("[title*='Download' i], [data-original-title*='Download' i], "
+                                   "[title*='Baixar' i], [data-original-title*='Baixar' i], [class*='download' i]")
+            if not baixar.count():
+                raise RuntimeError("o PDF do laudo não carregou na janela")
             with p.expect_download(timeout=TEMPO_LIMITE_MS) as d:
-                botao.click()
+                clicar_firme(baixar.first)
             dados = Path(d.value.path()).read_bytes()
         if not dados.startswith(b"%PDF"):
             return [], 1
@@ -1286,7 +1430,7 @@ class Tzion:
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(2500)
         if self.na_tela_de_login():
-            raise RuntimeError("o Tzion não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+            raise RuntimeError("o Tzion não aceitou o login (se a senha mudou, use Trocar senha na janela)")
 
     def campo_nome(self):
         return self.page.locator(
@@ -1554,7 +1698,7 @@ class Dis:
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(2500)
         if self.na_tela_de_login():
-            raise RuntimeError("o DIS não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+            raise RuntimeError("o DIS não aceitou o login (se a senha mudou, use Trocar senha na janela)")
 
     def campo_paciente(self):
         return self.page.locator(
@@ -1912,6 +2056,7 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
                 if not c:
                     continue
                 lab = classe(ctx, *c)
+                lab.pasta_erros = pasta_erros
                 print(f"Entrando no {lab.nome}...")
                 try:
                     lab.login()

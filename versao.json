@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.02",
- "novidades": "Primeira versão com atualização automática pelo GitHub.",
+ "versao": "2026.12.02.1",
+ "novidades": "Corrige os erros do Lab. Municipal (acha o ícone da impressora em qualquer coluna) e do Labor Clínico (pedido que abre em outra aba). Quando falhar, grava um diagnóstico sem dados de paciente em _erros.",
  "pip": [
   "playwright",
   "keyring",
@@ -16,7 +16,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "97feb4fd0666c867d617f855004be45f92e23d90bdc40643bfa9b55dc222a8ff",
+  "programa_enfermaria.py": "efaec8fbcb0fafafe4d1f67cff85aa2cac9d3b1e78374a9a9b0cef799f24e9bd",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }
