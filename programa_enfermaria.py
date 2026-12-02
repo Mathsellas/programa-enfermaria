@@ -39,7 +39,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.02.2"              # sobe a cada atualização publicada
+VERSAO = "2026.12.02.3"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -548,24 +548,44 @@ JS_SITUACAO_LABOR = r"""() => {
 # Estrutura da tela para diagnóstico: só nomes de elementos, classes, títulos e rótulos de
 # botões/colunas, com números trocados por #. Não pega texto de paciente.
 JS_ESTRUTURA = r"""(raiz) => {
-    const el = raiz || document.body;
-    const limpa = s => (s || '').replace(/\d/g, '#').replace(/\s+/g, ' ').trim().slice(0, 70);
+    // Só sobrevivem palavras de uma lista de termos de tela (botões, colunas, ícones).
+    // Qualquer outra palavra (por exemplo, um nome de paciente) vira "…".
+    const VOCAB = new Set(('visualizacao visualizar visualiza impressao imprimir impressora print printer laudo laudos ' +
+        'download baixar ver abrir fechar close detalhes detalhe pedido pedidos resultado resultados exame exames ' +
+        'liberado liberados aguardando status situacao data nome paciente atendimento acoes acao opcoes menu ' +
+        'filtrar pesquisar buscar voltar principal complementar nascimento convenio medico entrada coleta ' +
+        'disponivel parciais parcial em analise andamento novo do da de e o a os as por para fa btn icon glyphicon ' +
+        'modal dialog dropdown toggle tooltip table row col sm md lg xs show fade in active disabled primary ' +
+        'secondary success info warning danger default link outline pdf file eye search download-alt ' +
+        'mat icon button button-icon cursor pointer text center right left card cards num top item list badge ' +
+        'label header body footer content container wrapper actions action html php aspx index login').split(' '));
+    const norm = w => w.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+    const filtra = s => (s || '').replace(/\s+/g, ' ').trim().split(/([\s\/|:,;()\[\]"'=]+)/)
+        .map(w => /^[\s\/|:,;()\[\]"'=]*$/.test(w) ? w : (VOCAB.has(norm(w)) || /^[a-z]+(-[a-z]+)+$/.test(w) ? w : '…'))
+        .join('').replace(/\d/g, '#').slice(0, 80);
+    const caminho = s => { try { return new URL(s, location.href).pathname.replace(/[^\/]+/g, w => filtra(w)); }
+                          catch (e) { return '…'; } };
     const attrs = ['title', 'data-original-title', 'data-bs-original-title', 'aria-label', 'mattooltip',
                    'class', 'href', 'role', 'type', 'target'];
+    const el = raiz || document.body;
     const sel = 'button, a, i, img, svg, mat-icon, [title], [data-original-title], [data-bs-original-title],' +
                 ' [aria-label], [role=button], [onclick], th, label, iframe, embed, object, .modal, [class*=modal]';
     const out = [];
     el.querySelectorAll(sel).forEach(e => {
         if (out.length >= 250) return;
-        const a = attrs.map(n => e.getAttribute(n) ? `${n}="${limpa(e.getAttribute(n))}"` : '').filter(Boolean);
+        const a = attrs.filter(n => e.getAttribute(n)).map(n => {
+            const v = e.getAttribute(n);
+            return `${n}="${n === 'href' ? caminho(v) : filtra(v)}"`;
+        });
         if (e.hasAttribute('onclick')) a.push('onclick');
         const tag = e.tagName.toLowerCase();
-        const rotulo = ['th', 'label', 'button'].includes(tag) ? ` texto="${limpa(e.innerText)}"` : '';
+        const rotulo = ['th', 'label', 'button'].includes(tag) ? ` texto="${filtra(e.innerText)}"` : '';
         const vis = e.offsetParent === null && tag !== 'iframe' ? ' (escondido)' : '';
         out.push(`${tag} ${a.join(' ')}${rotulo}${vis}`);
     });
     return out;
 }"""
+
 
 
 def clicar_firme(alvo, tempo=10_000):
@@ -591,7 +611,8 @@ def diagnostico_tela(pasta_erros, nome, pagina, raiz=None, extra=""):
     try:
         pasta_erros.mkdir(parents=True, exist_ok=True)
         itens = pagina.evaluate(JS_ESTRUTURA, raiz.element_handle(timeout=3000) if raiz else None)
-        url = re.sub(r"\d", "#", pagina.url.split("?")[0])
+        url = pagina.evaluate(r"""() => location.pathname.replace(/\d/g, '#')
+                                  .replace(/[A-Za-zÀ-ú]{2,}(?:%20|\+|\s)[A-Za-zÀ-ú]{2,}/g, '…')""")
         texto = f"versão {VERSAO}\nendereço: {url}\n{extra}\n\n" + "\n".join(itens)
         (pasta_erros / f"_diagnostico {nome}.txt").write_text(texto, encoding="utf-8")
     except Exception:
@@ -604,6 +625,24 @@ def parecido(a, b):
 
 class OutroPaciente(Exception):
     """O laudo aberto é de outra pessoa (data de nascimento diferente)."""
+
+
+# Mensagem de lista vazia: marca as que já estão na tela, para só valer uma mensagem nova.
+_RE_VAZIO = r"/nenhum (pedido|resultado|registro)|n[aã]o (foram )?encontrad/i"
+JS_MARCAR_VAZIO = r"""() => {
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) if (%s.test(w.currentNode.nodeValue) && w.currentNode.parentElement)
+        w.currentNode.parentElement.setAttribute('data-pwvazio', '1');
+}""" % _RE_VAZIO
+JS_VAZIO_NOVO = r"""() => {
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    while (w.nextNode()) {
+        const pai = w.currentNode.parentElement;
+        if (pai && !pai.hasAttribute('data-pwvazio') && pai.offsetParent !== null
+            && %s.test(w.currentNode.nodeValue)) return true;
+    }
+    return false;
+}""" % _RE_VAZIO
 
 
 class LaborClinico:
@@ -695,6 +734,7 @@ class LaborClinico:
         self.campo_termo().first.fill(termo)
         assinatura = "() => (document.body.innerText.match(/\\d{8,}/g) || []).join(',')"
         antes = p.evaluate(assinatura)
+        p.evaluate(JS_MARCAR_VAZIO)  # a mensagem de "nenhum pedido" que já estava na tela não vale
         p.evaluate("() => document.querySelectorAll('[data-pwcard]').forEach(e => e.removeAttribute('data-pwcard'))")
         p.get_by_role("button", name=re.compile(r"FILTRAR", re.I)).first.click()
         p.wait_for_load_state("domcontentloaded")
@@ -704,10 +744,9 @@ class LaborClinico:
             pass
         # termo diferente do anterior: espera a lista de pedidos mudar (até 10 s)
         if termo != self.termo_atual:
-            vazio = r"() => /nenhum (pedido|resultado|registro)|n[aã]o (foram )?encontrad/i.test(document.body.innerText)"
             for _ in range(20):
                 try:
-                    if p.evaluate(assinatura) != antes or p.evaluate(vazio):
+                    if p.evaluate(assinatura) != antes or p.evaluate(JS_VAZIO_NOVO):
                         break
                 except Exception:
                     pass
@@ -719,8 +758,7 @@ class LaborClinico:
         # o filtrar() já esperou a lista mudar; aqui só um respiro curto (lista vazia não espera 8 s)
         try:
             self.page.wait_for_function(
-                r"() => /\d{8,}/.test(document.body.innerText) || "
-                r"/nenhum (pedido|resultado|registro)|n[aã]o (foram )?encontrad/i.test(document.body.innerText)",
+                r"() => /\d{8,}/.test(document.body.innerText) || (" + JS_VAZIO_NOVO + ")()",
                 timeout=2500)
         except Exception:
             return []
@@ -785,7 +823,15 @@ class LaborClinico:
         self.ctx.on("page", nova_aba)
         url_antes = p.url
         mudou = False
-        sinal = re.compile(r"DETALHES DO PEDIDO|Resultados dispon|Laudo\s+Principal|\bLiberad|\bAguardando", re.I)
+        forte = re.compile(r"DETALHES DO PEDIDO|Resultados dispon|Laudo\s+Principal", re.I)
+        fraco = re.compile(r"\bLiberad|\bAguardando", re.I)  # também aparecem nos cartões da lista
+
+        def abriu(pg):
+            texto = pg.evaluate("() => document.body.innerText") or ""
+            if forte.search(texto):
+                return True
+            return bool(fraco.search(texto)) and not pg.locator("[data-pwcard]").count() and \
+                not (pg is p and p.url == url_antes)
         try:
             clicar_firme(p.locator(f"[data-pwcard='{alvo[0]['i']}']"))
             for _ in range(80):  # até 20 s
@@ -798,14 +844,19 @@ class LaborClinico:
                     break
                 if p.url != url_antes or not p.locator("[data-pwcard]").count():
                     self.det, mudou = p, True
-                    if sinal.search(p.evaluate("() => document.body.innerText") or ""):
+                    if abriu(p):
                         break
         finally:
             self.ctx.remove_listener("page", nova_aba)
         try:
             if not mudou:
                 raise RuntimeError("o clique no cartão não abriu nada")
-            self.det.get_by_text(sinal).first.wait_for(timeout=15_000)
+            for _ in range(60):  # até 15 s
+                if abriu(self.det):
+                    break
+                self.det.wait_for_timeout(250)
+            else:
+                raise RuntimeError("a tela do pedido não apareceu")
         except Exception:
             if not self.diag_feito:
                 self.diag_feito = True
@@ -970,7 +1021,8 @@ JS_LINHAS_RESULTNET = r"""() => {
                         .map(th => (th.innerText || '').trim());
         const iStatus = ths.findIndex(t => /^(status|situa)/i.test(t));
         const status = (iStatus >= 0 && ths.length === tds.length ? textos[iStatus] : null) ??
-            (textos.find(t => t.length < 40 && /dispon|parcia|liberad|conclu|finaliz|impress|aguard|pendent|colet|andamento|process|an[aá]lise|triagem|recebid/i.test(t)) || '');
+            ([...textos].reverse().find(t => t.length < 40 && !/posto|unidade|local|setor|laborat/i.test(t)
+                && /dispon|parcia|liberad|conclu|finaliz|impress|aguard|pendent|colet|andamento|process|an[aá]lise|triagem|recebid/i.test(t)) || '');
         linhas.push({atend, quando, nome, status});
     });
     return linhas;
@@ -1132,21 +1184,28 @@ class ResultNet:
         alvo = self.botao_laudo(linha)
         self.fontes_antes = set(fontes_embutidas(p))
         clicar_firme(alvo)
-        try:
-            p.get_by_text(re.compile(r"Laudo do atendimento|Visualiza\S* .{0,5}Impress", re.I)).first.wait_for(
-                timeout=20_000)
-        except Exception:
+        # espera a janela do laudo de verdade (não o balão do ícone, que tem quase o mesmo texto)
+        janela = p.locator(".modal.show, .modal.in, .modal[style*='display: block'], [role='dialog']:visible")
+        for _ in range(80):  # até 20 s
+            if (janela.count() and janela.first.is_visible()) or \
+                    p.get_by_text(re.compile(r"Laudo do atendimento", re.I)).count():
+                break
+            p.wait_for_timeout(250)
+        else:
             self.diagnostico(linha, "a janela do laudo não abriu depois do clique")
             raise RuntimeError("a janela do laudo não abriu (diagnóstico gravado em _erros)")
-        p.wait_for_timeout(1500)
-        texto = p.evaluate("() => document.body.innerText")
-        m = re.search(r"nascimento:?\s*(\d{2}/\d{2}/\d{4})", texto, re.I)
+        m = None
+        for _ in range(16):  # a data de nascimento pode demorar a aparecer (até 4 s)
+            m = re.search(r"nascimento:?\s*(\d{2}/\d{2}/\d{4})", p.evaluate("() => document.body.innerText"), re.I)
+            if m:
+                break
+            p.wait_for_timeout(250)
         return linha, (ler_data(m.group(1)) if m else None)
 
     SELETOR_LAUDO = ("[title*='Visualiza' i], [data-original-title*='Visualiza' i], [data-bs-original-title*='Visualiza' i], "
                      "[title*='Impress' i], [data-original-title*='Impress' i], [data-bs-original-title*='Impress' i], "
                      "[aria-label*='Impress' i], [aria-label*='Visualiza' i], [mattooltip*='Impress' i], "
-                     ".fa-print, .glyphicon-print, [class*='print' i], [class*='impress' i], "
+                     ".fa-print, .glyphicon-print, .bi-printer, .mdi-printer, "
                      "mat-icon:text-is('print'), i:text-is('print')")
 
     def botao_laudo(self, linha):
@@ -1164,10 +1223,13 @@ class ResultNet:
                 self.page.wait_for_timeout(500)
             except Exception:
                 pass
-            todas = self.page.locator(self.SELETOR_LAUDO)
-            for k in range(todas.count()):
-                if todas.nth(k).is_visible():
-                    return todas.nth(k)
+            aberto = self.page.locator(".dropdown-menu.show, .dropdown-menu.open, .open > .dropdown-menu, "
+                                       "[role='menu']:visible")
+            for zona in (linha, aberto):
+                todas = zona.locator(self.SELETOR_LAUDO)
+                for k in range(todas.count()):
+                    if todas.nth(k).is_visible():
+                        return todas.nth(k)
         if cands.count():
             return cands.first  # escondido: clicar_firme tenta mesmo assim
         self.diagnostico(linha, "não achei o ícone da impressora na linha")
@@ -1930,6 +1992,11 @@ class SaidaComRotulo:
         self.trava = threading.Lock()
 
     def write(self, texto):
+        if getattr(_contexto, "rotulo", None) is None and not getattr(self.buffers, "b", ""):
+            with self.trava:  # sem paciente (ex.: a pergunta do console): sai na hora, sem esperar o fim da linha
+                self.destino.write(texto)
+                self.destino.flush()
+            return len(texto)
         buf = getattr(self.buffers, "b", "") + texto
         *linhas, resto = buf.split("\n")
         self.buffers.b = resto
@@ -2165,12 +2232,10 @@ def _rodar_sites(pacientes, pastas, pasta_erros, cred, fazer_boletim, fazer_exam
     planos = [(tipo, pl) for tipo, pl in planos if pl]
 
     # abre os navegadores e entra em todos os sites ao mesmo tempo
-    for _, (site, _, _) in planos:
-        site.abrir()
+    aberturas = {site: site.abrir() for _, (site, _, _) in planos}
 
     def entrar(site, classe, c):
-        if site.ctx is None:
-            raise RuntimeError("o navegador não abriu")
+        aberturas[site].result()  # se o navegador não abriu, mostra o motivo verdadeiro
         obj = Sisreg(site.ctx.new_page(), *c) if classe is None else classe(site.ctx, *c)
         obj.site = site
         obj.pasta_erros = pasta_erros

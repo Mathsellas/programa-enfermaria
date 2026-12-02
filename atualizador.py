@@ -34,6 +34,7 @@ SERVICO_CHAVE = "enfermaria-github"                  # nome no Gerenciador de Cr
 TEMPO_REDE = 15
 PERMITIDOS = re.compile(r"^[\w\- ]+\.(py|bat|md)$", re.I)
 OBRIGATORIO = "programa_enfermaria.py"
+BIBLIOTECAS = ["playwright", "keyring", "send2trash", "pypdf"]   # só instala as que faltarem
 
 
 class ErroAtualizacao(Exception):
@@ -163,12 +164,25 @@ def aplicar_arquivo(caminho):
         pacote = zipfile.ZipFile(io.BytesIO(Path(caminho).read_bytes()))
     except (zipfile.BadZipFile, OSError):
         raise ErroAtualizacao("esse arquivo não é um pacote de atualização (zip) válido")
-    novos = {}
+    novos, profundidade, pip = {}, {}, list(BIBLIOTECAS)
     for info in pacote.infolist():
-        nome = Path(info.filename.replace("\\", "/")).name  # ignora pastas dentro do zip
-        if not info.is_dir() and PERMITIDOS.match(nome):
-            novos[nome] = pacote.read(info)
-    return aplicar(novos)
+        partes = [x for x in info.filename.replace("\\", "/").split("/") if x]
+        if info.is_dir() or not partes or any(x.startswith("_versao_anterior") or x == ".." for x in partes):
+            continue  # nunca a cópia de segurança de uma versão antiga
+        nome = partes[-1]
+        if nome == "versao.json":
+            try:
+                pip += [str(x) for x in json.loads(pacote.read(info).decode("utf-8-sig")).get("pip") or []]
+            except Exception:
+                pass
+            continue
+        if not PERMITIDOS.match(nome):
+            continue
+        # o mesmo arquivo em duas pastas do zip: fica o que está mais perto da raiz
+        if nome in novos and profundidade[nome] <= len(partes):
+            continue
+        novos[nome], profundidade[nome] = pacote.read(info), len(partes)
+    return aplicar(novos, pip=sorted(set(pip)))
 
 
 # ---------------------------------------------------------------- troca
@@ -251,5 +265,5 @@ if __name__ == "__main__":  # quem publica: python atualizador.py --manifesto "o
         k = sys.argv.index("--manifesto")
         notas = sys.argv[k + 1] if len(sys.argv) > k + 1 else ""
         arqs = sorted(p.name for p in PASTA_PROGRAMA.iterdir() if p.is_file() and PERMITIDOS.match(p.name))
-        m = gerar_manifesto(PASTA_PROGRAMA, arqs, notas, ["playwright", "keyring", "send2trash", "pypdf"])
+        m = gerar_manifesto(PASTA_PROGRAMA, arqs, notas, BIBLIOTECAS)
         print(f"versao.json gerado: versão {m['versao']}, {len(m['arquivos'])} arquivos")

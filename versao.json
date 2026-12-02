@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.02.2",
- "novidades": "Mais rápido: SISREG, laboratórios e sites de imagem agora são consultados ao mesmo tempo, cada um no seu navegador. Na simulação, o tempo caiu pela metade.",
+ "versao": "2026.12.02.3",
+ "novidades": "Correções da revisão: laboratórios mais seguros contra pegar a lista errada ou o laudo de outro paciente, pergunta dos exames antigos volta a aparecer na tela preta, atualização por .zip instala o que faltar, diagnóstico de erro sem nenhum nome.",
  "pip": [
   "playwright",
   "keyring",
@@ -11,12 +11,12 @@
   "Abrir Programa Enfermaria.bat": "00a3103d53b81db2d9da76bf248050b46c6bb1ef36ee63ef1abe5a0fa4151292",
   "LEIA-ME.md": "859bb57dc340eb000871d7a7c39a46036a22d35cb6485f2762a2dce71e5e68cf",
   "app_enfermaria.py": "ca9f8e9a20c6895a60d01874a9f951a0bf52bc9e58cb06272f3291e21e43c3b4",
-  "atualizador.py": "872926aef9cb0623e3accb41e45d29482407e22037b33f2a829032d804863fc7",
+  "atualizador.py": "d9abfcbf0cd2c3f286e345e3cc00fb6303b0f22b1c1acd3f41c158010d08c1ca",
   "baixar-boletins.bat": "06ceb27a262428a71e742d6b616cf009eae13e664562ce3b8bf1aefacd16d1cf",
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "49cfa1b7e4d7a3f44c66c670101a4737b2128aea3681df3c3181d79716ea357e",
+  "programa_enfermaria.py": "ce592e3f8f42cc0d886a56e005b958564d237adf53d4819fa57cf2d3357156bc",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }
