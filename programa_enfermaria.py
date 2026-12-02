@@ -1,0 +1,2121 @@
+# -*- coding: utf-8 -*-
+"""
+Programa da enfermaria: boletins SISREG + exames do Labor Clínico em PDF.
+
+Como usar (detalhes no LEIA-ME.md):
+  1. Na planilha do censo, aba CENSO, aperte Ctrl+A e depois Ctrl+C.
+  2. Dê dois cliques em "baixar-tudo.bat" (ou baixar-boletins.bat / baixar-exames.bat).
+
+O programa:
+  - lê o censo copiado (área de transferência) ou o arquivo lista.txt;
+  - pega só STATUS = PENDENTE, ignora PSIQ e linhas sem número SISREG;
+  - cria uma pasta por paciente em Documentos\\Pacientes UPA;
+  - SISREG: salva o boletim atual como "NOME SOBRENOME SISREG.pdf"
+    (pula os DEVOLVIDOS, que precisam ser atualizados antes);
+  - Labor Clínico: acha os 3 pedidos mais recentes do paciente; os de até
+    5 dias são baixados sozinhos, os mais antigos ficam numa lista no fim
+    para você escolher se baixa;
+  - pasta de paciente que fica mais de 3 dias fora da lista vai para a Lixeira.
+  - lembra o que já baixou (boletim do dia, pedidos, imagens) e não baixa de novo;
+  - monta o pacote da atualização diária (PDF único por paciente) para a CRUE;
+  - pode rodar sozinho todo dia às 12:00 (app_enfermaria.py --automatico).
+
+Nenhum dado sai deste computador além do acesso aos próprios sistemas.
+"""
+
+import base64
+import csv
+import difflib
+import getpass
+import io
+import json
+import os
+import re
+import sys
+import unicodedata
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+
+# ---------------------------------------------------------------- CONFIGURAÇÃO
+VERSAO = "2026.12.02"              # sobe a cada atualização publicada
+SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
+LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
+LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
+TC1_URL = os.environ.get("TC1_URL", "https://icdm.asl.med.br:8081/web/")
+IMG2_URL = os.environ.get("IMG2_URL", "https://pacs.clinicadis.com.br/login")
+DIAS_IMAGENS = 7                  # tomografia/USG/RM: tudo da última semana
+PASTA_BASE = Path(os.environ.get(
+    "PACIENTES_PASTA", Path.home() / "Documents" / "Pacientes UPA"))
+TEMPO_LIMITE_MS = 45_000          # SISREG costuma ser lento
+DIAS_AUTOMATICO = 5               # exame com até 5 dias: baixa sozinho
+QUANTOS_EXAMES = 3                # últimos 3 pedidos
+DIAS_FORA_PARA_APAGAR = 3         # pasta vai para a Lixeira depois disso
+HORAS_CENSO_SALVO = 36            # execução automática usa o último censo lido se for desta idade
+HORAS_TRAVA = 3                   # trava de "já está rodando" vencida depois disso
+PARTICULAS = {"DA", "DE", "DO", "DAS", "DOS", "E", "D"}
+SERVICO_SISREG = "boletins-sisreg"   # nomes no Gerenciador de Credenciais do Windows
+SERVICO_LAB1 = "labor-clinico"
+SERVICO_LAB2 = "resultnet-labsorriso"
+SERVICO_TC1 = "tzion-icdm"
+SERVICO_IMG2 = "dis-animati"
+# ----------------------------------------------------------------------------
+
+
+def sem_acento(txt):
+    txt = unicodedata.normalize("NFD", str(txt))
+    return "".join(c for c in txt if unicodedata.category(c) != "Mn").upper().strip()
+
+
+def ler_data(txt):
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})", str(txt or ""))
+    if not m:
+        return None
+    try:
+        return date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        return None
+
+
+# ============================================================ LISTA DO CENSO
+def ler_area_transferencia():
+    try:
+        import tkinter
+        raiz = tkinter.Tk()
+        raiz.withdraw()
+        texto = raiz.clipboard_get()
+        raiz.destroy()
+        return texto
+    except Exception:
+        return ""
+
+
+def extrair_pacientes(texto):
+    """Censo colado (TAB) -> [{'nome', 'sisreg', 'nasc'}]."""
+    linhas = list(csv.reader(io.StringIO(texto), delimiter="\t"))
+    cab_idx = None
+    for i, linha in enumerate(linhas):
+        cels = [sem_acento(c) for c in linha]
+        if any(c == "PACIENTE" for c in cels) and any("REGULACAO" in c for c in cels):
+            cab_idx = i
+            break
+
+    pacientes = []
+    if cab_idx is None:
+        # lista.txt: "NÚMERO NOME DO PACIENTE [dd/mm/aaaa]" por linha
+        for linha in texto.splitlines():
+            m = re.match(r"\s*(\d{6,})\s*[;,\t\- ]\s*([^\d;]+?)\s*[;,\t ]*(\d{1,2}/\d{1,2}/\d{4})?\s*$", linha)
+            if m:
+                pacientes.append({"nome": m.group(2).strip(), "sisreg": m.group(1),
+                                  "nasc": ler_data(m.group(3))})
+        return pacientes
+
+    cab = [sem_acento(c) for c in linhas[cab_idx]]
+
+    def col(pred):
+        for j, c in enumerate(cab):
+            if pred(c):
+                return j
+        return None
+
+    c_nome = col(lambda c: c == "PACIENTE")
+    c_sis = col(lambda c: "REGULACAO" in c)
+    c_cli = col(lambda c: c.startswith("CLINICA"))
+    c_st = col(lambda c: c == "STATUS")
+    c_nasc = col(lambda c: "NASCIMENTO" in c)
+
+    vistos = set()
+    for linha in linhas[cab_idx + 1:]:
+        def val(j):
+            return linha[j].strip() if j is not None and j < len(linha) else ""
+        nome, sis = val(c_nome), re.sub(r"\D", "", val(c_sis))
+        clinica, status = sem_acento(val(c_cli)), sem_acento(val(c_st))
+        if not nome or not sis or "PSIQ" in clinica or sis in vistos:
+            continue
+        if c_st is not None and status != "PENDENTE":
+            continue
+        vistos.add(sis)
+        pacientes.append({"nome": nome, "sisreg": sis, "nasc": ler_data(val(c_nasc))})
+    return pacientes
+
+
+def limpar_nome(txt):
+    return re.sub(r'[<>:"/\\|?*]', "", re.sub(r"\s+", " ", sem_acento(txt))).strip(" .")
+
+
+def nome_curto(nome):
+    partes = [p for p in re.split(r"\s+", sem_acento(nome)) if p]
+    escolhidas = [partes[0]] if partes else ["PACIENTE"]
+    for p in partes[1:]:
+        if p not in PARTICULAS:
+            escolhidas.append(p)
+            break
+    return limpar_nome(" ".join(escolhidas))
+
+
+# ============================================================ PASTAS
+def substituir(pasta, padroes, novos, apagar_antigos=True):
+    """Grava os arquivos novos ({nome: bytes}) no lugar das versões anteriores do MESMO
+    exame (arquivos que batem com os padrões), para nunca ficar arquivo repetido.
+    Grava primeiro num temporário: se algo falhar, o arquivo antigo continua lá."""
+    pasta = Path(pasta)
+    temps = {}
+    for nome, dados in novos.items():
+        tmp = pasta / f"~{nome}.tmp"
+        tmp.write_bytes(dados)
+        temps[nome] = tmp
+    try:
+        if apagar_antigos:
+            for padrao in padroes:
+                for velho in pasta.glob(padrao):
+                    if velho.name in novos or velho.suffix.lower() != ".pdf":
+                        continue
+                    try:
+                        velho.unlink()
+                    except OSError:
+                        raise RuntimeError(f"não consegui substituir {velho.name}: "
+                                           "ele está aberto em outro programa? Feche e rode de novo")
+        for nome, tmp in temps.items():
+            try:
+                os.replace(tmp, pasta / nome)
+            except OSError:
+                raise RuntimeError(f"não consegui substituir {nome}: "
+                                   "ele está aberto em outro programa? Feche e rode de novo")
+    finally:
+        for tmp in temps.values():
+            if tmp.exists():
+                tmp.unlink()
+    return [pasta / n for n in novos]
+
+
+class Pastas:
+    """Uma pasta por paciente + controle de quando foi visto no censo pela última vez."""
+
+    def __init__(self, base):
+        self.base = Path(base)
+        self.base.mkdir(parents=True, exist_ok=True)
+        self.arq = self.base / "_controle.json"
+        try:
+            self.dados = json.loads(self.arq.read_text(encoding="utf-8"))
+        except Exception:
+            self.dados = {}
+
+    def do_paciente(self, pac):
+        sis = pac["sisreg"]
+        nasc = pac["nasc"].isoformat() if pac.get("nasc") else ""
+        if sis in self.dados:
+            nome_pasta = self.dados[sis]["pasta"]
+        else:
+            nome_pasta = limpar_nome(pac["nome"])
+            # outro paciente (outro SISREG, outra data de nascimento) com o mesmo nome:
+            # cada um fica na sua pasta
+            for s2, v in self.dados.items():
+                if s2 != sis and v["pasta"] == nome_pasta and (not nasc or v.get("nasc") != nasc):
+                    nome_pasta = f"{nome_pasta} {sis}"
+                    break
+        pasta = self.base / nome_pasta
+        pasta.mkdir(parents=True, exist_ok=True)
+        for tmp in pasta.glob("~*.tmp"):  # sobra de execução interrompida
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        reg = self.dados.get(sis, {})  # guarda o que já foi baixado (boletim do dia, exames)
+        reg.update({"pasta": nome_pasta, "visto": date.today().isoformat(), "nasc": nasc})
+        self.dados[sis] = reg
+        self.salvar()
+        return pasta
+
+    def salvar(self):
+        tmp = self.arq.with_name("_controle.tmp")
+        tmp.write_text(json.dumps(self.dados, indent=1, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.arq)
+
+    def limpar_antigas(self):
+        """Manda para a Lixeira as pastas de quem está há mais de 3 dias fora da lista."""
+        hoje, removidas = date.today(), []
+        em_uso = {v["pasta"] for v in self.dados.values()
+                  if (hoje - date.fromisoformat(v["visto"])).days <= DIAS_FORA_PARA_APAGAR}
+        for sis, v in list(self.dados.items()):
+            if (hoje - date.fromisoformat(v["visto"])).days <= DIAS_FORA_PARA_APAGAR:
+                continue
+            del self.dados[sis]
+            pasta = self.base / v["pasta"]
+            if v["pasta"] in em_uso or not pasta.exists():
+                continue
+            try:
+                from send2trash import send2trash
+                send2trash(str(pasta))
+                removidas.append(v["pasta"])
+            except Exception as e:
+                print(f"  Não consegui mandar {v['pasta']} para a Lixeira: {e}")
+                self.dados[sis] = v
+        self.salvar()
+        return removidas
+
+
+# ============================================================ CREDENCIAIS
+SISTEMAS = [
+    (SERVICO_SISREG, "SISREG"),
+    (SERVICO_LAB1, "Labor Clínico"),
+    (SERVICO_LAB2, "Lab. Municipal (ResultNET)"),
+    (SERVICO_TC1, "Tomografia ICDM (Tzion)"),
+    (SERVICO_IMG2, "Imagem DIS (Animati)"),
+]
+
+
+def perguntar_no_console(sistema):
+    usuario = input(f"Usuário do {sistema}: ").strip()
+    senha = getpass.getpass(f"Senha do {sistema} (não aparece ao digitar): ")
+    r = input("Guardar no Gerenciador de Credenciais do Windows para as próximas vezes? (s/n) ")
+    return usuario, senha, r.strip().lower().startswith("s")
+
+
+def obter_credenciais(servico, sistema, trocar=False, perguntar=None):
+    """Devolve (usuario, senha), ou None se a pessoa cancelar (o sistema é pulado)."""
+    try:
+        import keyring
+    except Exception:
+        keyring = None
+    if keyring and not trocar:
+        usuario = keyring.get_password(servico, "usuario")
+        senha = keyring.get_password(servico, usuario) if usuario else None
+        if usuario and senha:
+            return usuario, senha
+    resposta = (perguntar or perguntar_no_console)(sistema)
+    if not resposta or not resposta[0] or not resposta[1]:
+        return None
+    usuario, senha, guardar = resposta
+    if keyring and guardar:
+        keyring.set_password(servico, "usuario", usuario)
+        keyring.set_password(servico, usuario, senha)
+    return usuario, senha
+
+
+# ============================================================ SISREG
+class Sisreg:
+    def __init__(self, page, usuario, senha):
+        self.page = page
+        self.usuario = usuario
+        self.senha = senha
+
+    def na_tela_de_login(self):
+        return self.page.locator("input[type=password]").count() > 0
+
+    def login(self):
+        p = self.page
+        p.goto(SISREG_URL, wait_until="domcontentloaded")
+        if not self.na_tela_de_login():
+            return
+        campo_usuario = p.locator(
+            "input[name=usuario], input[type=text]:visible").first
+        campo_usuario.fill(self.usuario)
+        p.locator("input[type=password]").first.fill(self.senha)
+        botao = p.locator(
+            "input[type=submit], button[type=submit], input[value*=ntrar i], button:has-text('ntrar')")
+        if botao.count():
+            botao.first.click()
+        else:
+            p.locator("input[type=password]").first.press("Enter")
+        p.wait_for_load_state("domcontentloaded")
+        p.wait_for_timeout(1500)
+        if self.na_tela_de_login():
+            raise RuntimeError(
+                "O SISREG não aceitou o login. Confira usuário e senha "
+                "(rode trocar-senha.bat se a senha mudou).")
+
+    JS_MENU = r"""(clicar) => {
+        const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                                   .replace(/\s+/g, ' ').trim().toUpperCase();
+        const cands = [...document.querySelectorAll('a, li, span, div, td, button')]
+            .filter(e => norm(e.textContent) === 'SOLICITACOES');
+        for (const e of cands) {
+            // sobe até achar o bloco do menu que tem o título "CONSULTA ..."
+            let x = e.parentElement, titulo = null;
+            for (let i = 0; i < 8 && x; i++, x = x.parentElement) {
+                const t = norm(x.textContent);
+                if (t.includes('CONSULTA ')) { titulo = t; break; }
+            }
+            if (!titulo || !titulo.includes('CONSULTA HOSP')) continue;
+            if (titulo.includes('CONSULTA AMB') || titulo.includes('CONSULTA GERAL')) continue;
+            const a = e.closest('a') || e.querySelector('a') || e;
+            const href = a.getAttribute && a.getAttribute('href');
+            if (href && !/^\s*(#|javascript:)/i.test(href)) return {href: a.href};
+            if (clicar) { a.click(); return {clicado: true}; }
+            return {achou: true};
+        }
+        return null;
+    }"""
+
+    def abrir_pesquisa(self):
+        """CONSULTA HOSP > SOLICITAÇÕES, até aparecer o campo Código da Solicitação."""
+        p = self.page
+        if self.campo_codigo().count():
+            return
+        if self.na_tela_de_login():
+            self.login()
+        # 1) procura o item do menu direto no código da página (não depende do mouse)
+        for frame in p.frames:
+            try:
+                r = frame.evaluate(self.JS_MENU, True)
+            except Exception:
+                r = None
+            if r and r.get("href"):
+                p.goto(r["href"], wait_until="domcontentloaded")
+                break
+            if r and r.get("clicado"):
+                p.wait_for_load_state("domcontentloaded")
+                break
+        else:
+            # 2) plano B: passa o mouse no menu e clica
+            menu = p.get_by_text(re.compile(r"CONSULTA\s+HOSP", re.I)).first
+            menu.hover(timeout=10_000)
+            p.wait_for_timeout(500)
+            p.get_by_text(re.compile(r"^\s*SOLICITA.{1,2}ES\s*$", re.I)).first.click(timeout=10_000)
+            p.wait_for_load_state("domcontentloaded")
+        for _ in range(int(TEMPO_LIMITE_MS / 500)):
+            if self.campo_codigo().count():
+                return
+            p.wait_for_timeout(500)
+        raise RuntimeError("não abriu a tela de pesquisa (CONSULTA HOSP > SOLICITAÇÕES)")
+
+    def diagnostico(self, arquivo):
+        """Grava só a estrutura da tela (endereços sem parâmetros e itens do menu).
+        Não grava nomes, números nem links de resultados."""
+        p = self.page
+        sem_param = lambda u: (u or "").split("?")[0].split("#")[0]
+        linhas = [f"url: {sem_param(p.url)}",
+                  f"tela de login: {self.na_tela_de_login()}",
+                  f"frames: {[sem_param(f.url) for f in p.frames]}"]
+        for frame in p.frames:
+            try:
+                itens = frame.evaluate(r"""() => {
+                    const menu = /^(CONSULTA|SOLICITA|CANCELAR|PRINCIPAL|PERFIL|CONTATO|SAIR|ACESSO|EXPORTADOR)/;
+                    const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                                                 .replace(/\s+/g, ' ').trim().toUpperCase();
+                    return [...document.querySelectorAll('a, li, span')]
+                        .map(e => norm(e.textContent))
+                        .filter(t => t.length < 40 && menu.test(t) && !/\d/.test(t))
+                        .filter((t, i, a) => a.indexOf(t) === i).slice(0, 40);
+                }""")
+            except Exception as e:
+                itens = [f"erro: {type(e).__name__}"]
+            linhas.append(f"--- itens de menu no frame {sem_param(frame.url)}")
+            linhas += itens
+        Path(arquivo).write_text("\n".join(linhas), encoding="utf-8")
+
+    XPATH_CODIGO = ("xpath=//td[contains(normalize-space(.),'digo da Solicita')]"
+                    "/following-sibling::td[1]//input")
+
+    def area(self):
+        """Frame onde está a tela de pesquisa (a página inteira, se não houver frames)."""
+        for frame in self.page.frames:
+            try:
+                if frame.locator(self.XPATH_CODIGO).count():
+                    return frame
+            except Exception:
+                pass
+        return self.page.main_frame
+
+    def campo_codigo(self):
+        # input na mesma linha do rótulo "Código da Solicitação", em qualquer frame
+        return self.area().locator(self.XPATH_CODIGO)
+
+    JS_MARCAR_VELHAS = r"""() => document.querySelectorAll('tr').forEach(tr => {
+        const temData = [...tr.children].some(td => td.tagName === 'TD'
+            && /^\s*\d{2}\.\d{2}\.\d{4}\s*$/.test(td.innerText || ''));
+        if (temData) tr.setAttribute('data-pwvelho', '1');
+    })"""
+
+    def pesquisar(self, sisreg):
+        """Devolve (situacao, linha_resultado) ou (None, None) se não achou."""
+        self.abrir_pesquisa()
+        f = self.area()
+        campo = f.locator(self.XPATH_CODIGO).first
+        campo.wait_for(timeout=TEMPO_LIMITE_MS)
+        campo.fill(sisreg)
+        # marca as linhas da pesquisa anterior, para nunca ler o paciente errado
+        f.evaluate(self.JS_MARCAR_VELHAS)
+        # apaga o título "RESULTADOS DA PESQUISA" antigo: só conta quando ele reaparecer
+        f.evaluate(r"""() => [...document.querySelectorAll('body *')]
+            .filter(e => /RESULTADOS DA PESQUISA/i.test(e.innerText || '')
+                         && ![...e.children].some(c => /RESULTADOS DA PESQUISA/i.test(c.innerText || '')))
+            .forEach(e => { e.textContent = ''; })""")
+        f.get_by_role("button", name=re.compile("PESQUISAR", re.I)).first.click()
+        # espera sumirem as linhas antigas (página recarregou ou o resultado foi trocado)
+        # e aparecer o bloco RESULTADOS DA PESQUISA
+        fim = TEMPO_LIMITE_MS / 500
+        pronto = False
+        for _ in range(int(fim)):
+            self.page.wait_for_timeout(500)
+            try:
+                f = self.area()
+                pronto = f.evaluate(
+                    "() => !document.querySelector('tr[data-pwvelho]') && "
+                    "/RESULTADOS DA PESQUISA/i.test(document.body.innerText)")
+            except Exception:
+                pronto = False  # página trocando no meio da leitura
+            if pronto:
+                break
+        if not pronto:
+            raise RuntimeError("o SISREG não respondeu à pesquisa a tempo")
+        self.page.wait_for_timeout(500)
+        linhas = f.locator("tr:not([data-pwvelho])").filter(
+            has=f.locator(":scope > td", has_text=re.compile(r"^\s*\d{2}\.\d{2}\.\d{4}\s*$")))
+        if linhas.count() == 0:
+            return None, None
+        linha = linhas.first
+        situacao = sem_acento(linha.locator(":scope > td").last.inner_text())
+        return situacao, linha
+
+    def salvar_boletim(self, linha, destino, sisreg=None):
+        p = self.page
+        alvo = linha.locator(":scope > td").nth(1)
+        nova_aba = None
+        try:
+            with p.context.expect_page(timeout=8000) as info:
+                alvo.click()
+            nova_aba = info.value
+        except Exception:
+            nova_aba = None
+        pagina = nova_aba or p
+        pagina.wait_for_load_state("domcontentloaded")
+        try:
+            pagina.wait_for_load_state("networkidle", timeout=15_000)
+        except Exception:
+            pagina.wait_for_timeout(2000)  # página que nunca fica parada: segue mesmo assim
+        if not nova_aba and any(fr.get_by_text(re.compile("RESULTADOS DA PESQUISA", re.I)).count()
+                                for fr in p.frames):
+            raise RuntimeError("o boletim não abriu ao clicar no resultado")
+        texto = " ".join(fr.evaluate("() => document.body ? document.body.innerText : ''")
+                         for fr in pagina.frames)
+        confere = sisreg in re.sub(r"\D", " ", texto).split() if sisreg else True
+        try:
+            pagina.emulate_media(media="print")
+            dados = pagina.pdf(format="A4", print_background=True,
+                               margin={"top": "8mm", "bottom": "8mm", "left": "8mm", "right": "8mm"})
+            # um só boletim por pasta: o novo substitui o anterior (mesmo que o nome mude)
+            substituir(destino.parent, ["*SISREG*.pdf"], {destino.name: dados})
+        finally:
+            pagina.emulate_media(media="screen")
+            if nova_aba:
+                nova_aba.close()
+            else:
+                # volta para a pesquisa; se não der, a próxima pesquisa reabre pelo menu
+                try:
+                    p.go_back(wait_until="commit", timeout=15_000)
+                    p.wait_for_timeout(1000)
+                except Exception:
+                    pass
+        return confere
+
+
+# ============================================================ LABOR CLÍNICO
+JS_NORM = r"""const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+                                 .replace(/\s+/g, ' ').trim().toUpperCase();"""
+
+JS_CARTOES = r"""() => {
+    %s
+    const ehCartao = t => /^\s*\d{8,}/.test(t) && /\d{2}\/\d{2}\/\d{4}/.test(t)
+                          && /[A-Z]{3,}/.test(norm(t).replace(/[^A-Z ]/g, ' '));
+    document.querySelectorAll('[data-pwcard]').forEach(e => e.removeAttribute('data-pwcard'));
+    const cands = [...document.querySelectorAll('body *')].filter(e => ehCartao(e.innerText || ''));
+    // cartão = o menor elemento que ainda tem número do pedido, data e nome
+    const cartoes = cands.filter(e => !cands.some(f => f !== e && e.contains(f)));
+    return cartoes.map((e, i) => {
+        e.setAttribute('data-pwcard', String(i));
+        const linhas = (e.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+        return {
+            i,
+            pedido: ((e.innerText || '').match(/\d{8,}/) || [''])[0],
+            datas: (e.innerText || '').match(/\d{2}\/\d{2}\/\d{4}/g) || [],
+            nomes: linhas.filter(l => /[A-Za-zÀ-ú]{2,}/.test(l) && !/\d/.test(l)).map(norm),
+        };
+    });
+}""" % JS_NORM
+
+
+# Na tela do pedido, abaixo dos laudos, cada exame pedido aparece como "Liberado" ou "Aguardando".
+JS_SITUACAO_LABOR = r"""() => {
+    const t = (document.body.innerText || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+    return [(t.match(/\bLIBERAD[OA]S?\b/g) || []).length, (t.match(/\bAGUARDANDO\b/g) || []).length];
+}"""
+
+
+def parecido(a, b):
+    return difflib.SequenceMatcher(None, sem_acento(a), sem_acento(b)).ratio()
+
+
+class OutroPaciente(Exception):
+    """O laudo aberto é de outra pessoa (data de nascimento diferente)."""
+
+
+class LaborClinico:
+    nome = "Labor Clínico"
+
+    def __init__(self, ctx, usuario, senha):
+        self.ctx = ctx
+        self.page = ctx.new_page()
+        self.usuario = usuario
+        self.senha = senha
+        self.termo_atual = None
+
+    # ---------------------------------------------------------------- login
+    def na_tela_de_login(self):
+        return self.page.locator("input[type=password]").count() > 0
+
+    def fechar_aviso(self, espera=6000):
+        """Fecha o aviso da LGPD clicando em ACESSAR MEUS RESULTADOS."""
+        botao = self.page.get_by_text(re.compile(r"ACESSAR MEUS RESULTADOS", re.I)).first
+        try:
+            botao.wait_for(state="visible", timeout=espera)
+            botao.click()
+            self.page.wait_for_timeout(800)
+        except Exception:
+            pass
+
+    def login(self):
+        p = self.page
+        p.goto(LAB1_URL, wait_until="domcontentloaded")
+        if not self.na_tela_de_login():
+            self.fechar_aviso()
+            return
+        senha = p.locator("input[type=password]").first
+        usuario = p.locator(
+            "xpath=(//input[@type='password'])[1]/preceding::input"
+            "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]")
+        usuario.fill(self.usuario)
+        senha.fill(self.senha)
+        # Tipo de usuário = Convênio
+        for sel in p.locator("select").all():
+            opcoes = sel.locator("option").all_inner_texts()
+            alvo = [o for o in opcoes if "CONVENIO" in sem_acento(o)]
+            if alvo:
+                sel.select_option(label=alvo[0])
+                break
+        botao = p.get_by_role("button", name=re.compile(r"^\s*Entrar\s*$", re.I))
+        if botao.count():
+            botao.first.click()
+        else:
+            p.locator("input[type=submit]").first.click()
+        p.wait_for_load_state("domcontentloaded")
+        p.wait_for_timeout(1500)
+        if self.na_tela_de_login():
+            raise RuntimeError("o Labor Clínico não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+        self.fechar_aviso()
+
+    # ---------------------------------------------------------------- pesquisa
+    def campo_termo(self):
+        return self.page.locator("input[placeholder*='termo' i]")
+
+    def abrir_resultados(self):
+        p = self.page
+        if self.campo_termo().count():
+            return
+        if self.na_tela_de_login():
+            self.login()
+        if not self.campo_termo().count():
+            link = p.get_by_role("link", name=re.compile(r"^\s*Resultados\s*$", re.I))
+            if link.count():
+                link.first.click()
+                p.wait_for_load_state("domcontentloaded")
+            self.fechar_aviso()
+        self.campo_termo().first.wait_for(timeout=TEMPO_LIMITE_MS)
+
+    def filtrar(self, termo):
+        p = self.page
+        self.abrir_resultados()
+        # "Filtrar por" = nome do paciente
+        for sel in p.locator("select").all():
+            opcoes = sel.locator("option").all_inner_texts()
+            alvo = [o for o in opcoes if "PACIENTE" in sem_acento(o)]
+            if alvo:
+                sel.select_option(label=alvo[0])
+                break
+        self.fechar_aviso(espera=1500)
+        self.campo_termo().first.fill(termo)
+        assinatura = "() => (document.body.innerText.match(/\\d{8,}/g) || []).join(',')"
+        antes = p.evaluate(assinatura)
+        p.evaluate("() => document.querySelectorAll('[data-pwcard]').forEach(e => e.removeAttribute('data-pwcard'))")
+        p.get_by_role("button", name=re.compile(r"FILTRAR", re.I)).first.click()
+        p.wait_for_load_state("domcontentloaded")
+        try:
+            p.wait_for_load_state("networkidle", timeout=15_000)
+        except Exception:
+            pass
+        # termo diferente do anterior: espera a lista de pedidos mudar (até 10 s)
+        if termo != self.termo_atual:
+            for _ in range(20):
+                try:
+                    if p.evaluate(assinatura) != antes:
+                        break
+                except Exception:
+                    pass
+                p.wait_for_timeout(500)
+        p.wait_for_timeout(800)
+        self.termo_atual = termo
+
+    def cartoes(self):
+        try:
+            self.page.wait_for_function(
+                r"() => /\d{8,}/.test(document.body.innerText)", timeout=8000)
+        except Exception:
+            return []
+        return self.page.evaluate(JS_CARTOES)
+
+    def lista_cortada(self, quantos_cartoes):
+        """True se a tela mostra só parte dos pedidos ("Exibindo 20 de 3363")."""
+        texto = self.page.evaluate("() => document.body.innerText")
+        m = re.search(r"Exibindo\s+(\d+)\s+de\s+(\d+)", texto, re.I)
+        if m:
+            return int(m.group(2)) > int(m.group(1))
+        return quantos_cartoes >= 20
+
+    def casar(self, pac, cartoes):
+        achados = []
+        for c in cartoes:
+            datas = [ler_data(d) for d in c["datas"]]
+            entrada = datas[0] if datas else None
+            nasc = datas[1] if len(datas) > 1 else None
+            semelhanca = max([parecido(n, pac["nome"]) for n in c["nomes"]] or [0])
+            if pac.get("nasc") and nasc:
+                ok = nasc == pac["nasc"] and semelhanca >= 0.6
+            else:
+                ok = semelhanca >= 0.85
+            if ok and entrada:
+                achados.append({"pedido": c["pedido"], "entrada": entrada})
+        return achados
+
+    def cartoes_do_paciente(self, pac):
+        """Pedidos do paciente, do mais novo ao mais antigo.
+
+        Filtra pelo primeiro nome (aguenta erro de digitação no resto). Se a lista
+        vier cortada (nome comum, muitos pedidos), filtra de novo pelo nome completo."""
+        partes = sem_acento(pac["nome"]).split()
+        termos = [partes[0]] + ([" ".join(partes)] if len(partes) > 1 else [])
+        por_pedido = {}
+        for termo in termos:
+            self.filtrar(termo)
+            cartoes = self.cartoes()
+            for a in self.casar(pac, cartoes):
+                a["termo"] = termo
+                por_pedido.setdefault(a["pedido"], a)
+            if not self.lista_cortada(len(cartoes)):
+                break
+        return sorted(por_pedido.values(), key=lambda a: a["entrada"], reverse=True)
+
+    # ---------------------------------------------------------------- laudo
+    def abrir_pedido(self, pedido, termo):
+        p = self.page
+        self.fechar_aviso(espera=1500)
+        if not p.locator("[data-pwcard]").count() or self.termo_atual != termo:
+            self.filtrar(termo)
+        dados = self.cartoes()
+        alvo = [c for c in dados if c["pedido"] == pedido]
+        if not alvo:
+            raise RuntimeError("pedido não apareceu na lista")
+        p.locator(f"[data-pwcard='{alvo[0]['i']}']").click()
+        p.wait_for_load_state("domcontentloaded")
+        try:
+            p.get_by_text(re.compile(r"DETALHES DO PEDIDO|Resultados dispon", re.I)).first.wait_for(
+                timeout=TEMPO_LIMITE_MS)
+        except Exception:
+            raise RuntimeError("a tela do pedido não abriu")
+
+    def baixar_laudos(self, destino_base, pedido):
+        """Na tela do pedido, baixa cada 'Laudo' e substitui as versões anteriores
+        deste pedido. Devolve (salvos, quantos_falharam)."""
+        p = self.page
+        p.wait_for_timeout(800)
+        laudos = p.get_by_text(re.compile(r"^\s*Laudo", re.I))
+        novos, falhas = {}, 0
+        for k in range(laudos.count()):
+            nome = destino_base.name if k == 0 else f"{destino_base.stem} ({k + 1}).pdf"
+            try:
+                novos[nome] = self.capturar_pdf(laudos.nth(k))
+            except Exception:
+                falhas += 1
+        if not novos:
+            return [], falhas
+        # só apaga versões antigas deste pedido se todos os laudos vieram desta vez
+        salvos = substituir(destino_base.parent, [f"LAB * {pedido}.pdf", f"LAB * {pedido} (*).pdf"],
+                            novos, apagar_antigos=(falhas == 0))
+        return salvos, falhas
+
+    def capturar_pdf(self, alvo):
+        """Clica no laudo e pega o PDF, venha ele em aba nova, download ou na mesma aba."""
+        p, ctx = self.page, self.ctx
+        novas, downloads = [], []
+
+        def ao_baixar(d):
+            downloads.append(d)
+
+        def nova_pagina(pg):
+            novas.append(pg)
+            pg.on("download", ao_baixar)
+
+        ctx.on("page", nova_pagina)
+        p.on("download", ao_baixar)
+        url_antes = p.url
+        try:
+            alvo.click()
+            url = None
+            for _ in range(120):  # até 30 s
+                p.wait_for_timeout(250)
+                if downloads:
+                    break
+                for pg in novas:
+                    if pg.url and pg.url != "about:blank":
+                        url = pg.url
+                if url:
+                    break
+                if p.url != url_antes and re.search(r"\.pdf|amazonaws", p.url, re.I):
+                    url = p.url
+                    break
+            if downloads:
+                caminho = downloads[0].path()
+                dados = Path(caminho).read_bytes()
+            elif url:
+                resp = ctx.request.get(url, timeout=TEMPO_LIMITE_MS)
+                dados = resp.body()
+            else:
+                raise RuntimeError("o laudo não abriu")
+            if not dados.startswith(b"%PDF"):
+                raise RuntimeError("o laudo não veio em PDF")
+            return dados
+        finally:
+            ctx.remove_listener("page", nova_pagina)
+            p.remove_listener("download", ao_baixar)
+            for pg in novas:
+                try:
+                    pg.close()
+                except Exception:
+                    pass
+            if p.url != url_antes:
+                try:
+                    p.go_back(wait_until="domcontentloaded")
+                except Exception:
+                    pass
+
+    def voltar_lista(self):
+        p = self.page
+        try:
+            p.go_back(wait_until="domcontentloaded")
+            p.wait_for_timeout(800)
+        except Exception:
+            pass
+
+    def arquivo(self, ped):
+        return f"LAB {ped['entrada']:%d-%m-%Y} {ped['pedido']}.pdf"
+
+    def confirmar(self, pac, ped):
+        return True  # os cartões já foram conferidos pela data de nascimento
+
+    def candidatos(self, pac):
+        peds = self.cartoes_do_paciente(pac)
+        for ped in peds:
+            ped["fonte"] = self
+            ped["ordem"] = datetime.combine(ped["entrada"], time())
+        return peds
+
+    def situacao(self):
+        """Na tela do pedido: "COMPLETO n", "PARCIAL liberados/total" ou "" (não deu para ler)."""
+        try:
+            liberados, aguardando = self.page.evaluate(JS_SITUACAO_LABOR)
+        except Exception:
+            return "", 0
+        if not liberados and not aguardando:
+            return "", 0
+        if not aguardando:
+            return f"COMPLETO {liberados}", 0
+        return f"PARCIAL {liberados}/{liberados + aguardando}", aguardando
+
+    def baixar_pedido(self, pac, pasta, pedido):
+        self.abrir_pedido(pedido["pedido"], pedido["termo"])
+        try:
+            situacao, _ = self.situacao()
+            anterior = pedido.get("anterior", "")
+            if situacao and situacao == anterior and (pasta / self.arquivo(pedido)).exists():
+                pedido["sem_novidade"] = True  # nenhum exame novo liberado desde o último download
+                return [], 0
+            pedido["status"] = situacao
+            return self.baixar_laudos(pasta / self.arquivo(pedido), pedido["pedido"])
+        finally:
+            self.voltar_lista()
+
+
+# ============================================================ RESULTNET (LAB. MUNICIPAL)
+JS_LINHAS_RESULTNET = r"""() => {
+    const linhas = [];
+    document.querySelectorAll('[data-pwrow]').forEach(e => e.removeAttribute('data-pwrow'));
+    document.querySelectorAll('table tbody tr').forEach(tr => {
+        const tds = [...tr.children].filter(c => c.tagName === 'TD');
+        if (tds.length < 4 || tr.offsetParent === null) return;
+        const textos = tds.map(td => (td.innerText || '').replace(/\s+/g, ' ').trim());
+        const quando = textos.find(t => /^\d{2}\/\d{2}\/\d{4}/.test(t));
+        const atend = textos.find(t => /^[A-Z]{1,5}-\d{4}-\d+$/.test(t));
+        const nome = textos.filter(t => /[A-Za-zÀ-ú]{2,}/.test(t) && !/\d/.test(t))
+                           .sort((a, b) => b.length - a.length)[0];
+        if (!quando || !atend || !nome) return;
+        tr.setAttribute('data-pwrow', atend);
+        linhas.push({atend, quando, nome, status: textos[textos.length - 2] || ''});
+    });
+    return linhas;
+}"""
+
+JS_BAIXAR_NA_PAGINA = r"""async (url) => {
+    const r = await fetch(url, {credentials: 'include'});
+    const b = new Uint8Array(await r.arrayBuffer());
+    let s = '';
+    for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+    return btoa(s);
+}"""
+
+
+class ResultNet:
+    """Laboratório Municipal (ResultNET / LIGA Sistemas)."""
+    nome = "Lab. Municipal"
+
+    def __init__(self, ctx, usuario, senha):
+        self.ctx = ctx
+        self.page = ctx.new_page()
+        self.usuario = usuario
+        self.senha = senha
+        self.preparado = False
+        self.fontes_antes = set()
+
+    def na_tela_de_login(self):
+        return self.page.locator("input[type=password]").count() > 0
+
+    def login(self):
+        p = self.page
+        self.preparado = False
+        p.goto(LAB2_URL, wait_until="domcontentloaded")
+        if not self.na_tela_de_login():
+            return
+        p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
+                  "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
+                  ).fill(self.usuario)
+        p.locator("input[type=password]").first.fill(self.senha)
+        botao = p.get_by_role("button", name=re.compile(r"^\s*Acessar\s*$", re.I))
+        if botao.count():
+            botao.first.click()
+        else:
+            p.locator("input[type=password]").first.press("Enter")
+        p.wait_for_load_state("domcontentloaded")
+        p.wait_for_timeout(1500)
+        if self.na_tela_de_login():
+            raise RuntimeError("o Lab. Municipal não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+
+    def escolher_opcao(self, select, preferencias):
+        """Escolhe no <select> a primeira opção cujo texto bate com uma das preferências."""
+        opcoes = select.locator("option").all_inner_texts()
+        for pref in preferencias:
+            for o in opcoes:
+                if re.search(pref, sem_acento(o)):
+                    select.select_option(label=o)
+                    return o
+        return None
+
+    def preparar(self):
+        """Período de 30 dias, máximo de linhas por página e Pesquisar (uma vez por sessão)."""
+        p = self.page
+        if self.na_tela_de_login():
+            self.login()
+        if self.preparado and p.locator("input[placeholder*='refinada' i]").count():
+            return
+        periodo_ok = False
+        for sel in p.locator("select").all():
+            textos = [sem_acento(t) for t in sel.locator("option").all_inner_texts()]
+            if any("ONTEM" in t or "HOJE" in t for t in textos):
+                escolhida = self.escolher_opcao(sel, [r"\b30\b", r"MES", r"\b15\b", r"\b7\b|SEMANA"])
+                periodo_ok = bool(escolhida and re.search(r"30|MES", sem_acento(escolhida)))
+            elif any(re.fullmatch(r"\d+", t.strip()) for t in textos):
+                maior = max((t.strip() for t in sel.locator("option").all_inner_texts()
+                             if t.strip().isdigit()), key=int)
+                sel.select_option(label=maior)
+        if not periodo_ok:
+            # sem opção de 30 dias: escreve a data de início direto no campo
+            inicio = (date.today() - timedelta(days=30)).strftime("%d/%m/%Y")
+            p.evaluate(r"""(ini) => {
+                const lab = [...document.querySelectorAll('label, span, td, div')]
+                    .find(e => /^\s*In[ií]cio:?\s*$/i.test(e.textContent || ''));
+                let campo = lab && (lab.querySelector('input') || lab.nextElementSibling);
+                if (campo && campo.tagName !== 'INPUT') campo = campo.querySelector('input');
+                if (!campo) return;
+                campo.removeAttribute('readonly'); campo.removeAttribute('disabled');
+                campo.value = ini;
+                campo.dispatchEvent(new Event('input', {bubbles: true}));
+                campo.dispatchEvent(new Event('change', {bubbles: true}));
+            }""", inicio)
+        p.get_by_role("button", name=re.compile(r"^\s*Pesquisar\s*$", re.I)).first.click()
+        p.wait_for_load_state("domcontentloaded")
+        try:
+            p.wait_for_load_state("networkidle", timeout=15_000)
+        except Exception:
+            pass
+        p.locator("input[placeholder*='refinada' i]").first.wait_for(timeout=TEMPO_LIMITE_MS)
+        p.wait_for_timeout(1000)
+        self.preparado = True
+
+    def buscar(self, termo):
+        self.preparar()
+        campo = self.page.locator("input[placeholder*='refinada' i]").first
+        campo.fill("")
+        campo.fill(termo)
+        self.page.wait_for_timeout(1200)
+        return self.page.evaluate(JS_LINHAS_RESULTNET)
+
+    def candidatos(self, pac):
+        termo = sem_acento(pac["nome"]).split()[0]
+        minimo = 0.75 if pac.get("nasc") else 0.85  # com nascimento, confere de novo no laudo
+        achados = []
+        for lin in self.buscar(termo):
+            if parecido(lin["nome"], pac["nome"]) < minimo:
+                continue
+            m = re.search(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?", lin["quando"])
+            if not m:
+                continue
+            quando = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
+                              int(m.group(4) or 0), int(m.group(5) or 0))
+            status = sem_acento(lin.get("status", ""))
+            pronto = not status or bool(re.search(r"DISPON|PARCIA|LIBERAD|CONCLU|FINALIZ|IMPRESS", status))
+            achados.append({"pedido": lin["atend"], "entrada": quando.date(), "ordem": quando,
+                            "termo": termo, "fonte": self, "sem_resultado": not pronto,
+                            "status": status})
+        return achados
+
+    def arquivo(self, ped):
+        return f"LAB {ped['entrada']:%d-%m-%Y} {ped['pedido']}.pdf"
+
+    def fechar_laudo(self):
+        p = self.page
+        for sel in ["button.close", "[aria-label*='close' i]", "[aria-label*='fechar' i]",
+                    ".modal button:has-text('×')", ".modal-header button"]:
+            botao = p.locator(sel)
+            try:
+                if botao.count() and botao.first.is_visible():
+                    botao.first.click()
+                    break
+            except Exception:
+                pass
+        else:
+            p.keyboard.press("Escape")
+        p.wait_for_timeout(600)
+
+    def pdf_do_laudo(self):
+        """Pega o PDF que está dentro da janela do laudo (iframe/embed/object) aberta agora."""
+        return pdf_embutido(self.ctx, self.page, ignorar=self.fontes_antes)
+
+    def abrir_laudo(self, ped):
+        """Abre a janela do laudo do atendimento. Devolve (célula de botões, nascimento mostrado)."""
+        p = self.page
+        self.buscar(ped["termo"])
+        linha = p.locator(f"tr[data-pwrow='{ped['pedido']}']")
+        if not linha.count():
+            raise RuntimeError("atendimento não apareceu na pesquisa")
+        ultima = linha.locator(":scope > td").last
+        imprimir = ultima.locator("[title*='Visualiza' i], [data-original-title*='Visualiza' i], "
+                                  "[title*='Impress' i], [data-original-title*='Impress' i]")
+        alvo = imprimir.first if imprimir.count() else ultima.locator("button, a").first
+        self.fontes_antes = set(fontes_embutidas(p))
+        alvo.click()
+        try:
+            p.get_by_text(re.compile(r"Laudo do atendimento", re.I)).first.wait_for(timeout=TEMPO_LIMITE_MS)
+        except Exception:
+            raise RuntimeError("a janela do laudo não abriu")
+        p.wait_for_timeout(1500)
+        texto = p.evaluate("() => document.body.innerText")
+        m = re.search(r"nascimento:?\s*(\d{2}/\d{2}/\d{4})", texto, re.I)
+        return ultima, (ler_data(m.group(1)) if m else None)
+
+    def confirmar(self, pac, ped):
+        """Confere a data de nascimento no laudo, sem baixar (para pedidos antigos)."""
+        if not pac.get("nasc"):
+            return True
+        try:
+            _, nasc = self.abrir_laudo(ped)
+        finally:
+            self.fechar_laudo()
+        return nasc is None or nasc == pac["nasc"]
+
+    def baixar_pedido(self, pac, pasta, ped):
+        p = self.page
+        ultima, nasc = self.abrir_laudo(ped)
+        try:
+            if nasc and pac.get("nasc") and nasc != pac["nasc"]:
+                raise OutroPaciente()
+            dados = None
+            for _ in range(10):  # o PDF pode demorar a carregar
+                dados = self.pdf_do_laudo()
+                if dados:
+                    break
+                p.wait_for_timeout(1000)
+        finally:
+            self.fechar_laudo()
+        if not dados:
+            # plano B: botão de download da linha
+            baixar = ultima.locator("[title*='Download' i], [data-original-title*='Download' i], "
+                                    "[title*='Baixar' i], [data-original-title*='Baixar' i]")
+            botao = baixar.first if baixar.count() else ultima.locator("button, a").nth(1)
+            with p.expect_download(timeout=TEMPO_LIMITE_MS) as d:
+                botao.click()
+            dados = Path(d.value.path()).read_bytes()
+        if not dados.startswith(b"%PDF"):
+            return [], 1
+        return substituir(pasta, [f"LAB * {ped['pedido']}.pdf"], {self.arquivo(ped): dados}), 0
+
+
+def com_nova_tentativa(lab, acao):
+    """Roda a ação; se der erro (sessão caiu etc.), entra de novo e tenta mais uma vez."""
+    try:
+        return acao()
+    except OutroPaciente:
+        raise
+    except Exception:
+        try:
+            lab.login()
+        except Exception:
+            pass
+        return acao()
+
+
+def chave_exame(lab, ped):
+    return f"{lab.nome}|{ped['pedido']}"
+
+
+def ja_baixado(reg, pasta, lab, ped):
+    """True se este pedido já foi baixado inteiro antes e não mudou desde então.
+    Pedido que estava com resultado parcial é baixado de novo quando a situação muda."""
+    r = reg.get("exames", {}).get(chave_exame(lab, ped))
+    if not r or r.get("recusado") or not (pasta / lab.arquivo(ped)).exists():
+        return False
+    antes, agora = r.get("status", ""), ped.get("status", "")
+    return not ("PARCIA" in antes and agora != antes)
+
+
+def registrar_exame(reg, lab, ped, **extra):
+    reg.setdefault("exames", {})[chave_exame(lab, ped)] = {
+        "status": ped.get("status", ""), "dia": date.today().isoformat(), **extra}
+
+
+def etapa_exames(labs, pac, pasta, reg=None):
+    """Os 3 pedidos mais recentes somando os laboratórios; até 5 dias baixa,
+    mais antigos viram pendência. Pedido já baixado antes (reg) não é baixado de novo.
+    Devolve (pendencias, resumo_parcial)."""
+    hoje = date.today()
+    reg = reg if reg is not None else {}
+    ja = 0
+    pend, res = [], {"exames": 0, "aguardando": [], "sem_exame": [], "falhas": []}
+    rotulo = nome_curto(pac["nome"])
+    pedidos = []
+    for lab in labs:
+        try:
+            pedidos += com_nova_tentativa(lab, lambda: lab.candidatos(pac))
+        except Exception as e:
+            msg = str(e).splitlines()[0][:150]
+            res["falhas"].append((rotulo, f"exames ({lab.nome}): {msg}"))
+            print(f"    exames ({lab.nome}): FALHOU na busca ({msg})")
+    if not pedidos:
+        if not res["falhas"]:
+            res["sem_exame"].append(rotulo)
+            print("    exames: nenhum pedido encontrado nos laboratórios")
+        return pend, res
+    pedidos.sort(key=lambda d: d["ordem"], reverse=True)
+    contados = 0
+    for ped in pedidos:
+        if contados >= QUANTOS_EXAMES:
+            break
+        lab = ped["fonte"]
+        quando = f"{ped['entrada']:%d/%m} ({lab.nome})"
+        idade = (hoje - ped["entrada"]).days
+        if ja_baixado(reg, pasta, lab, ped):
+            contados += 1
+            ja += 1
+            continue
+        if idade > DIAS_AUTOMATICO:
+            r = reg.get("exames", {}).get(chave_exame(lab, ped), {})
+            if (pasta / lab.arquivo(ped)).exists() or r.get("recusado"):
+                contados += 1  # já baixado, ou você já disse que não quer
+                ja += 1
+                continue
+            try:
+                if not com_nova_tentativa(lab, lambda: lab.confirmar(pac, ped)):
+                    continue  # homônimo: data de nascimento diferente, não conta
+            except Exception:
+                pass  # na dúvida, deixa na lista para você decidir
+            contados += 1
+            pend.append((pac, pasta, ped, idade))
+            print(f"    exames: pedido de {quando}, {idade} dias, ficou para você decidir")
+            continue
+        if ped.get("sem_resultado"):
+            contados += 1
+            res["aguardando"].append(f"{rotulo} ({quando})")
+            print(f"    exames: pedido de {quando} ainda sem resultado")
+            continue
+        ped["anterior"] = reg.get("exames", {}).get(chave_exame(lab, ped), {}).get("status", "")
+        try:
+            salvos, falhas = com_nova_tentativa(lab, lambda: lab.baixar_pedido(pac, pasta, ped))
+        except OutroPaciente:
+            continue  # homônimo: data de nascimento diferente, não conta
+        except Exception as e:
+            contados += 1
+            msg = str(e).splitlines()[0][:150]
+            res["falhas"].append((rotulo, f"exames: pedido de {quando}: {msg}"))
+            print(f"    exames: pedido de {quando} FALHOU ({msg})")
+            continue
+        contados += 1  # os 3 mais recentes contam mesmo sem resultado ainda
+        if ped.get("sem_novidade"):
+            ja += 1
+            continue
+        parcial = re.match(r"PARCIAL (\d+)/(\d+)", ped.get("status", ""))
+        if salvos:
+            res["exames"] += len(salvos)
+            extra = f", só {parcial.group(1)} de {parcial.group(2)} exames liberados" if parcial else ""
+            print(f"    exames: pedido de {quando} salvo ({len(salvos)} laudo(s){extra})")
+            if parcial:
+                res["aguardando"].append(f"{rotulo} ({quando}: {parcial.group(1)} de "
+                                         f"{parcial.group(2)} liberados, baixa de novo quando sair o resto)")
+            if not falhas:
+                registrar_exame(reg, lab, ped)
+        if falhas:
+            res["falhas"].append((rotulo, f"exames: {falhas} laudo(s) do pedido de {quando} não abriram"))
+            print(f"    exames: {falhas} laudo(s) do pedido de {quando} não abriram")
+        if not salvos and not falhas:
+            res["aguardando"].append(f"{rotulo} ({quando})")
+            print(f"    exames: pedido de {quando} ainda sem resultado")
+    if not (pend or res["exames"] or res["aguardando"] or res["falhas"] or contados):
+        res["sem_exame"].append(rotulo)
+        print("    exames: nenhum pedido deste paciente nos laboratórios (só homônimos)")
+    elif ja and not (pend or res["exames"] or res["aguardando"] or res["falhas"]):
+        print(f"    exames: nada novo ({ja} pedido(s) já baixado(s) antes)")
+    return pend, res
+
+
+# ============================================================ TOMOGRAFIAS: TZION (ICDM)
+JS_LINHAS_TZION = r"""() => {
+    const norm = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '')
+                                 .replace(/\s+/g, ' ').trim().toUpperCase();
+    const marcado = td => {
+        if (!td) return null;
+        const cb = td.querySelector('input[type=checkbox]');
+        if (cb) return cb.checked;
+        const classes = [td, ...td.querySelectorAll('*')]
+            .map(e => (e.getAttribute('class') || '').toLowerCase()).join(' ');
+        const icone = (td.innerText || '').toLowerCase();
+        if (/fa-square-o|\bfa-square\b|unchecked|uncheck|outline_blank|fa-times|fa-ban/.test(classes)
+            || /outline_blank/.test(icone)) return false;
+        if (/fa-check|check-square|glyphicon-ok|\bchecked\b|\bcheck\b/.test(classes)
+            || /^check_box$|^check$|^done$/.test(icone.trim())) return true;
+        const t = norm(td.innerText);
+        if (/^(SIM|S|TRUE|✓|✔)$/.test(t)) return true;
+        if (/^(NAO|N|FALSE)$/.test(t)) return false;
+        return null;
+    };
+    const linhas = [];
+    document.querySelectorAll('[data-pwtc]').forEach(e => e.removeAttribute('data-pwtc'));
+    document.querySelectorAll('tbody tr').forEach((tr, k) => {
+        const tds = [...tr.children].filter(c => c.tagName === 'TD');
+        if (tds.length < 6 || tr.offsetParent === null) return;
+        const txt = tds.map(td => (td.getAttribute('title') || td.innerText || '').replace(/\s+/g, ' ').trim());
+        const iData = txt.findIndex(t => /^\d{2}\/\d{2}\/\d{4}\s+\d{1,2}:\d{2}/.test(t));
+        const iIdade = txt.findIndex(t => /^\d+\s*a/i.test(t));
+        if (iData < 0 || iIdade < 1) return;
+        const id = (txt.find(t => /^\d{3,}/.test(t)) || '').match(/^\d+/);
+        tr.setAttribute('data-pwtc', String(k));
+        linhas.push({
+            k, id: id ? id[0] : '', nome: norm(txt[iIdade - 1]), idade: parseInt(txt[iIdade], 10),
+            quando: txt[iData], procedimento: txt[iIdade + 2] || '',
+            laudado: marcado(tds[iData + 2]),
+        });
+    });
+    return linhas;
+}"""
+
+
+def idade_em(nasc, quando):
+    anos = quando.year - nasc.year
+    if (quando.month, quando.day) < (nasc.month, nasc.day):
+        anos -= 1
+    return anos
+
+
+def nome_bate(nome_lista, nome_censo, tem_nasc, minimo=0.8):
+    """Compara nomes. Se a lista corta o nome ('RIBEIR...'), compara só o pedaço visível,
+    mas isso só vale quando há data de nascimento para confirmar pela idade. Sem
+    nascimento no censo, o nome tem que estar inteiro e quase igual."""
+    a = sem_acento(nome_lista).replace("…", "...")
+    b = sem_acento(nome_censo)
+    if a.endswith("..."):
+        if not tem_nasc:
+            return False
+        a = a[:-3].strip()
+        b = b[:len(a)]
+    return parecido(a, b) >= (minimo if tem_nasc else 0.9)
+
+
+class Tzion:
+    """Tomografias do ICDM (Tzion Report Center)."""
+    nome = "Tomografia ICDM"
+
+    def __init__(self, ctx, usuario, senha):
+        self.ctx = ctx
+        self.page = ctx.new_page()
+        self.usuario = usuario
+        self.senha = senha
+        self.semana_ok = False
+
+    def na_tela_de_login(self):
+        return self.page.locator("input[type=password]").count() > 0
+
+    def login(self):
+        p = self.page
+        self.semana_ok = False
+        p.goto(TC1_URL, wait_until="domcontentloaded")
+        p.wait_for_timeout(1500)
+        if not self.na_tela_de_login():
+            return
+        p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
+                  "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
+                  ).fill(self.usuario)
+        p.locator("input[type=password]").first.fill(self.senha)
+        botao = p.get_by_role("button", name=re.compile(r"Entrar", re.I))
+        if botao.count():
+            botao.first.click()
+        else:
+            p.locator("input[type=password]").first.press("Enter")
+        p.wait_for_load_state("domcontentloaded")
+        p.wait_for_timeout(2500)
+        if self.na_tela_de_login():
+            raise RuntimeError("o Tzion não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+
+    def campo_nome(self):
+        return self.page.locator(
+            "xpath=//*[normalize-space(text())='Nome do paciente']/following::input[1]")
+
+    def buscar(self, termo):
+        p = self.page
+        if self.na_tela_de_login():
+            self.login()
+        self.campo_nome().first.wait_for(timeout=TEMPO_LIMITE_MS)
+        if not self.semana_ok:
+            semana = p.get_by_label(re.compile(r"^\s*Semana\s*$", re.I))
+            if semana.count():
+                semana.first.check()
+            else:
+                p.get_by_text(re.compile(r"^\s*Semana\s*$", re.I)).first.click()
+            for sel in p.locator("select").all():
+                nums = [t.strip() for t in sel.locator("option").all_inner_texts() if t.strip().isdigit()]
+                if "25" in nums:
+                    sel.select_option(label=max(nums, key=int))
+            self.semana_ok = True
+        self.campo_nome().first.fill(termo)
+        p.evaluate("() => document.querySelectorAll('[data-pwtc]').forEach(e => e.removeAttribute('data-pwtc'))")
+        p.get_by_role("button", name=re.compile(r"Buscar", re.I)).first.click()
+        try:
+            p.wait_for_load_state("networkidle", timeout=15_000)
+        except Exception:
+            pass
+        p.wait_for_timeout(1500)
+        return p.evaluate(JS_LINHAS_TZION)
+
+    def casar(self, pac, linhas):
+        achados = []
+        for lin in linhas:
+            m = re.search(r"(\d{2})/(\d{2})/(\d{4})\s+(\d{1,2}):(\d{2})", lin["quando"])
+            if not m or not nome_bate(lin["nome"], pac["nome"], bool(pac.get("nasc"))):
+                continue
+            quando = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
+                              int(m.group(4)), int(m.group(5)))
+            # homônimo: a idade da lista tem que bater com o nascimento do censo
+            idade = lin["idade"]
+            idade_ok = isinstance(idade, (int, float)) and idade == idade  # NaN = idade ilegível
+            if pac.get("nasc") and idade_ok and \
+                    min(abs(idade_em(pac["nasc"], d) - idade) for d in (quando.date(), date.today())) > 0:
+                continue
+            achados.append({"id": lin["id"] or quando.strftime("%H%M%S"), "quando": quando,
+                            "laudado": lin["laudado"], "procedimento": lin["procedimento"]})
+        return achados
+
+    def exames(self, pac):
+        """Tomografias da última semana deste paciente. Busca pelo primeiro nome e,
+        se não achar, olha a lista inteira da semana (cobre erro no primeiro nome)."""
+        termo = sem_acento(pac["nome"]).split()[0]
+        achados = self.casar(pac, self.buscar(termo))
+        termo_usado = termo
+        if not achados and pac.get("nasc"):  # lista inteira só com nascimento para conferir
+            achados = self.casar(pac, self.buscar(""))
+            termo_usado = ""
+        for a in achados:
+            a["termo"] = termo_usado
+        return achados
+
+    def arquivo(self, ex):
+        return f"TC {ex['quando']:%d-%m-%Y} {ex['id']}.pdf"
+
+    def baixar(self, pac, pasta, ex):
+        p, ctx = self.page, self.ctx
+        linhas = self.buscar(ex["termo"])
+        alvo = [l for l in linhas if (l["id"] or "") == ex["id"] or
+                (not l["id"] and ex["quando"].strftime("%d/%m/%Y %H:%M") in l["quando"])]
+        if not alvo:
+            raise RuntimeError("exame não apareceu na lista")
+        linha = p.locator(f"tr[data-pwtc='{alvo[0]['k']}']")
+        impressora = linha.locator("[title*='mprim' i], [data-original-title*='mprim' i], "
+                                   "[title*='print' i], .fa-print, [class*='print' i]")
+        if not impressora.count():
+            raise RuntimeError("não achei a impressora na linha do exame")
+        botao = impressora.first
+        dados = capturar_documento(ctx, p, botao, aceita_html=ex["laudado"] is True)
+        return substituir(pasta, [f"TC * {ex['id']}.pdf"], {self.arquivo(ex): dados})[0]
+
+
+def capturar_documento(ctx, p, botao, aceita_html=True):
+    """Clica no botão do laudo e devolve o PDF, venha ele como download, aba nova,
+    visualizador dentro da página ou depois de um assistente de impressão.
+    aceita_html=False: não imprime página HTML (pode ser um aviso de laudo pendente)."""
+    antes = set(fontes_embutidas(p))
+    novas, downloads = [], []
+
+    def ao_baixar(d):
+        downloads.append(d)
+
+    def nova_pagina(pg):
+        novas.append(pg)
+        pg.on("download", ao_baixar)
+
+    ctx.on("page", nova_pagina)
+    p.on("download", ao_baixar)
+    try:
+        try:
+            botao.click(timeout=5000)
+        except Exception:
+            botao.dispatch_event("click")  # ícone pequeno/escondido: clica pelo código
+        dados, confirmou = None, 0
+        for _ in range(80):  # até ~40 s
+            p.wait_for_timeout(500)
+            if downloads:
+                dados = Path(downloads[0].path()).read_bytes()
+                break
+            for pg in novas:
+                if pg.url and pg.url != "about:blank":
+                    try:
+                        pg.wait_for_load_state("domcontentloaded", timeout=10_000)
+                    except Exception:
+                        pass
+                    if re.search(r"\.pdf|application/pdf", pg.url, re.I) or pg.url.startswith("blob:"):
+                        dados = buscar_bytes(ctx, pg, pg.url)
+                    else:
+                        dados = pdf_embutido(ctx, pg)
+                        if not dados:
+                            pg.wait_for_timeout(2000)
+                            dados = pdf_embutido(ctx, pg)
+                        if not dados and aceita_html:  # laudo em HTML: imprime a própria página
+                            pg.emulate_media(media="print")
+                            dados = pg.pdf(format="A4", print_background=True)
+                    break
+            if dados:
+                break
+            dados = pdf_embutido(ctx, p, ignorar=antes)
+            if dados:
+                break
+            # assistente de impressão: confirma (Imprimir / Gerar / Visualizar / OK)
+            if confirmou < 2:
+                dialogo = p.locator("[role=dialog]:visible, .modal:visible, .k-window:visible")
+                if dialogo.count():
+                    ok = dialogo.first.get_by_role("button", name=re.compile(
+                        r"imprimir|gerar|visualizar|baixar|download|pdf|^\s*ok\s*$|confirmar", re.I))
+                    if ok.count():
+                        ok.first.click()
+                        confirmou += 1
+        if not dados or not dados.startswith(b"%PDF"):
+            raise RuntimeError("o laudo não abriu em PDF")
+        return dados
+    finally:
+        ctx.remove_listener("page", nova_pagina)
+        p.remove_listener("download", ao_baixar)
+        for pg in novas:
+            try:
+                pg.close()
+            except Exception:
+                pass
+        try:
+            p.keyboard.press("Escape")
+        except Exception:
+            pass
+
+
+def buscar_bytes(ctx, pagina, url):
+    dados = b""
+    if not url.startswith("blob:"):
+        try:
+            dados = ctx.request.get(url, timeout=TEMPO_LIMITE_MS).body()
+        except Exception:
+            dados = b""
+    if not dados.startswith(b"%PDF"):
+        for fr in pagina.frames:
+            try:
+                dados = base64.b64decode(fr.evaluate(JS_BAIXAR_NA_PAGINA, url))
+            except Exception:
+                continue
+            if dados.startswith(b"%PDF"):
+                break
+    return dados if dados.startswith(b"%PDF") else None
+
+
+def fontes_embutidas(pagina):
+    try:
+        return pagina.evaluate("""() => [...document.querySelectorAll('iframe, embed, object')]
+            .filter(e => e.offsetParent !== null || e.getClientRects().length)
+            .map(e => e.src || e.data || e.getAttribute('src') || e.getAttribute('data') || '')
+            .filter(Boolean)""")
+    except Exception:
+        return []
+
+
+def pdf_embutido(ctx, pagina, ignorar=()):
+    """PDF mostrado dentro da página (iframe/embed/object), inclusive via visualizador ?file=.
+    Fontes que já estavam na tela antes do clique (ignorar) não contam."""
+    from urllib.parse import unquote, urljoin
+    for fonte in fontes_embutidas(pagina):
+        if fonte in ignorar:
+            continue
+        urls = [fonte]
+        m = re.search(r"[?&#]file=([^&#]+)", fonte)
+        if m:
+            urls.insert(0, urljoin(fonte, unquote(m.group(1))))
+        for url in urls:
+            if url.startswith("about:"):
+                continue
+            dados = buscar_bytes(ctx, pagina, url)
+            if dados:
+                return dados
+    return None
+
+
+# ============================================================ IMAGENS: DIS (ANIMATI PACS)
+JS_LINHAS_DIS = r"""() => {
+    const norm = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '')
+                                 .replace(/\s+/g, ' ').trim().toUpperCase();
+    const linhas = [];
+    document.querySelectorAll('[data-pwdis]').forEach(e => e.removeAttribute('data-pwdis'));
+    document.querySelectorAll('tbody tr').forEach((tr, k) => {
+        const tds = [...tr.children].filter(c => c.tagName === 'TD');
+        if (tds.length < 6 || tr.offsetParent === null) return;
+        const txt = tds.map(td => (td.innerText || '').replace(/\s+/g, ' ').trim());
+        const iData = txt.findIndex(t => /^\d{2}\/\d{2}\/\d{4}\s+\d{1,2}:\d{2}/.test(t));
+        let iNome = txt.findIndex(t => /[♀♂]\s*\d+\s*$/.test(t));
+        if (iNome < 0) iNome = iData - 2;
+        if (iData < 0 || iNome < 0) return;
+        const m = txt[iNome].match(/^(.*?)\s*[♀♂]?\s*(\d+)?\s*$/);
+        const link = [...tr.querySelectorAll('a, button, span')]
+            .find(e => /baixar\s+laudo/i.test(e.innerText || ''));
+        tr.setAttribute('data-pwdis', String(k));
+        linhas.push({
+            k, id: (txt[iNome - 1] || '').match(/^\d+$/) ? txt[iNome - 1] : '',
+            nome: norm(m ? m[1] : txt[iNome]), idade: m && m[2] ? parseInt(m[2], 10) : null,
+            quando: txt[iData], mod: txt[iData + 1] || '', descricao: txt[iData + 2] || '',
+            laudado: !!link,
+        });
+    });
+    return linhas;
+}"""
+
+TIPOS_IMAGEM = [("MR", "RM"), ("CT", "TC"), ("US", "USG"), ("CR", "RX"), ("DX", "RX"), ("MG", "MAMO")]
+
+
+class Dis:
+    """TC, USG e RM do DIS Centro de Diagnóstico (Animati PACS)."""
+    nome = "Imagem DIS"
+
+    def __init__(self, ctx, usuario, senha):
+        self.ctx = ctx
+        self.page = ctx.new_page()
+        self.usuario = usuario
+        self.senha = senha
+
+    def na_tela_de_login(self):
+        return self.page.locator("input[type=password]").count() > 0
+
+    def login(self):
+        p = self.page
+        p.goto(IMG2_URL, wait_until="domcontentloaded")
+        p.wait_for_timeout(1500)
+        if not self.na_tela_de_login():
+            return
+        p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
+                  "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
+                  ).fill(self.usuario)
+        p.locator("input[type=password]").first.fill(self.senha)
+        botao = p.get_by_role("button", name=re.compile(r"Acessar|Entrar", re.I))
+        if botao.count():
+            botao.first.click()
+        else:
+            p.locator("input[type=password]").first.press("Enter")
+        p.wait_for_load_state("domcontentloaded")
+        p.wait_for_timeout(2500)
+        if self.na_tela_de_login():
+            raise RuntimeError("o DIS não aceitou o login (rode trocar-senha.bat se a senha mudou)")
+
+    def campo_paciente(self):
+        return self.page.locator(
+            "xpath=//*[starts-with(normalize-space(text()),'Paciente')]/following::input[1]")
+
+    def buscar(self, termo):
+        p = self.page
+        if self.na_tela_de_login():
+            self.login()
+        campo = self.campo_paciente().first
+        campo.wait_for(timeout=TEMPO_LIMITE_MS)
+        campo.fill(termo)
+        p.evaluate("() => document.querySelectorAll('[data-pwdis]').forEach(e => e.removeAttribute('data-pwdis'))")
+        p.get_by_role("button", name=re.compile(r"Buscar exames", re.I)).first.click()
+        try:
+            p.wait_for_load_state("networkidle", timeout=15_000)
+        except Exception:
+            pass
+        p.wait_for_timeout(1500)
+        return p.evaluate(JS_LINHAS_DIS)
+
+    def casar(self, pac, linhas):
+        limite = datetime.now() - timedelta(days=DIAS_IMAGENS)
+        achados = []
+        for lin in linhas:
+            m = re.search(r"(\d{2})/(\d{2})/(\d{4})\s+(\d{1,2}):(\d{2})", lin["quando"])
+            if not m or not nome_bate(lin["nome"], pac["nome"], bool(pac.get("nasc"))):
+                continue
+            quando = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
+                              int(m.group(4)), int(m.group(5)))
+            if quando < limite:
+                continue
+            idade = lin["idade"]
+            if pac.get("nasc") and isinstance(idade, int) and \
+                    min(abs(idade_em(pac["nasc"], d) - idade) for d in (quando.date(), date.today())) > 0:
+                continue  # homônimo: idade diferente
+            tipo = next((t for cod, t in TIPOS_IMAGEM if cod in lin["mod"].upper()), "IMAGEM")
+            achados.append({"id": lin["id"], "quando": quando, "laudado": lin["laudado"],
+                            "tipo": tipo, "descricao": lin["descricao"]})
+        return achados
+
+    def exames(self, pac):
+        """Busca pelo primeiro nome; se não achar, pelo último sobrenome (cobre erro no primeiro nome)."""
+        partes = [x for x in sem_acento(pac["nome"]).split() if x not in PARTICULAS]
+        termos = [partes[0]] + ([partes[-1]] if len(partes) > 1 and pac.get("nasc") else [])
+        for termo in termos:
+            achados = self.casar(pac, self.buscar(termo))
+            if achados:
+                for a in achados:
+                    a["termo"] = termo
+                return achados
+        return []
+
+    def arquivo(self, ex):
+        desc = limpar_nome(re.sub(r"^\s*[A-Z]{2,4}\s*-\s*", "", ex["descricao"]))[:40].strip()
+        return f"{ex['tipo']} {ex['quando']:%d-%m-%Y %H%M} {desc} DIS.pdf".replace("  ", " ")
+
+    def baixar(self, pac, pasta, ex):
+        p = self.page
+        linhas = self.buscar(ex["termo"])
+        alvo = [l for l in linhas if ex["quando"].strftime("%d/%m/%Y %H:%M") in l["quando"]
+                and nome_bate(l["nome"], pac["nome"], bool(pac.get("nasc")))
+                and l["descricao"] == ex["descricao"]]
+        if not alvo:
+            raise RuntimeError("exame não apareceu na lista")
+        linha = p.locator(f"tr[data-pwdis='{alvo[0]['k']}']")
+        botao = linha.get_by_text(re.compile(r"Baixar\s+laudo", re.I)).first
+        dados = capturar_documento(self.ctx, p, botao)
+        nome = self.arquivo(ex)
+        antigo = f"{ex['tipo']} {ex['quando']:%d-%m-%Y %H%M} DIS.pdf"  # nome da versão anterior do programa
+        return substituir(pasta, [nome, antigo], {nome: dados})[0]
+
+
+def etapa_imagens(fontes, pac, pasta):
+    """Todos os exames de imagem da última semana; os ainda sem laudo vão para o resumo."""
+    res = {"imagens": 0, "sem_laudo": [], "falhas": []}
+    rotulo = nome_curto(pac["nome"])
+    ja = 0
+    for fonte in fontes:
+        try:
+            exames = com_nova_tentativa(fonte, lambda: fonte.exames(pac))
+        except Exception as e:
+            msg = str(e).splitlines()[0][:150]
+            res["falhas"].append((rotulo, f"imagem ({fonte.nome}): {msg}"))
+            print(f"    imagem ({fonte.nome}): FALHOU na busca ({msg})")
+            continue
+        for ex in exames:
+            quando = f"{ex.get('tipo', 'TC')} de {ex['quando']:%d/%m %H:%M} ({fonte.nome})"
+            if ex["laudado"] is False:
+                res["sem_laudo"].append(f"{rotulo} ({quando})")
+                print(f"    imagem: {quando} ainda sem laudo")
+                continue
+            if (pasta / fonte.arquivo(ex)).exists():
+                ja += 1
+                continue  # já baixada antes
+            try:
+                com_nova_tentativa(fonte, lambda: fonte.baixar(pac, pasta, ex))
+                res["imagens"] += 1
+                print(f"    imagem: {quando} salva")
+            except Exception as e:
+                msg = str(e).splitlines()[0][:150]
+                if ex["laudado"] is None:
+                    res["sem_laudo"].append(f"{rotulo} ({quando}, não consegui abrir o laudo)")
+                    print(f"    imagem: {quando} não abriu, talvez ainda sem laudo ({msg})")
+                else:
+                    res["falhas"].append((rotulo, f"imagem: {quando}: {msg}"))
+                    print(f"    imagem: {quando} FALHOU ({msg})")
+    if ja and not (res["imagens"] or res["sem_laudo"] or res["falhas"]):
+        print(f"    imagem: nada novo ({ja} exame(s) já baixado(s) antes)")
+    return res
+
+
+# ============================================================ PACOTE DA ATUALIZAÇÃO (CRUE)
+def data_do_arquivo(arq):
+    m = re.search(r"(\d{2})-(\d{2})-(\d{4})(?: (\d{2})(\d{2}))?", arq.name)
+    if not m:
+        return datetime.min
+    try:
+        return datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
+                        int(m.group(4) or 0), int(m.group(5) or 0))
+    except ValueError:
+        return datetime.min
+
+
+def montar_pacote(pasta, rotulo, reg):
+    """Junta num PDF só: boletim SISREG de hoje + laudos de laboratório + exames de imagem
+    (mais novos primeiro). Fica um pacote por pasta, trocado a cada execução.
+    Só monta se o boletim de hoje já foi baixado. Devolve True se montou."""
+    if reg.get("boletim") != date.today().isoformat():
+        return False
+    boletins = sorted(pasta.glob("*SISREG*.pdf"))
+    if not boletins:
+        return False
+    try:
+        from pypdf import PdfWriter
+    except ImportError:
+        raise RuntimeError("falta instalar o pypdf (rode o instalar.bat de novo)")
+    todos = [a for a in pasta.glob("*.pdf") if not a.name.startswith("~")]
+    labs = sorted((a for a in todos if a.name.startswith("LAB ")), key=data_do_arquivo, reverse=True)
+    imagens = sorted((a for a in todos if a not in labs and a not in boletins
+                      and "ATUALIZACAO" not in a.name), key=data_do_arquivo, reverse=True)
+    escritor, pulados = PdfWriter(), []
+    for arq in boletins[:1] + labs + imagens:
+        try:
+            escritor.append(str(arq), outline_item=arq.stem)
+        except Exception:
+            pulados.append(arq.name)
+    saida = io.BytesIO()
+    escritor.write(saida)
+    nome = f"{rotulo} ATUALIZACAO {date.today():%d-%m-%Y}.pdf"
+    substituir(pasta, ["* ATUALIZACAO *.pdf"], {nome: saida.getvalue()})
+    if pulados:
+        print(f"    pacote CRUE de {rotulo}: não consegui juntar {', '.join(pulados)}")
+    return True
+
+
+# ============================================================ PRINCIPAL
+def abrir_navegador(pw):
+    caminho = os.environ.get("NAVEGADOR")
+    if caminho:
+        return pw.chromium.launch(executable_path=caminho, headless=True)
+    try:
+        return pw.chromium.launch(channel="chrome", headless=True)
+    except Exception:
+        return pw.chromium.launch(headless=True)
+
+
+ARQ_CENSO = "_censo.json"
+
+
+def guardar_censo(pacientes):
+    """Guarda (só neste computador, junto das pastas) o último censo lido, para a
+    execução automática do meio-dia, quando ninguém copiou o censo."""
+    PASTA_BASE.mkdir(parents=True, exist_ok=True)
+    dados = {"lido": datetime.now().isoformat(timespec="minutes"),
+             "pacientes": [{"nome": p["nome"], "sisreg": p["sisreg"],
+                            "nasc": p["nasc"].isoformat() if p.get("nasc") else ""} for p in pacientes]}
+    arq = PASTA_BASE / ARQ_CENSO
+    tmp = arq.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dados, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, arq)
+
+
+def censo_guardado():
+    """Último censo lido, se não for velho demais. Devolve (pacientes, quando) ou ([], None)."""
+    try:
+        dados = json.loads((PASTA_BASE / ARQ_CENSO).read_text(encoding="utf-8"))
+        lido = datetime.fromisoformat(dados["lido"])
+    except Exception:
+        return [], None
+    if datetime.now() - lido > timedelta(hours=HORAS_CENSO_SALVO):
+        return [], lido
+    pacientes = [{"nome": p["nome"], "sisreg": p["sisreg"],
+                  "nasc": date.fromisoformat(p["nasc"]) if p.get("nasc") else None}
+                 for p in dados.get("pacientes", [])]
+    return pacientes, lido
+
+
+def carregar_pacientes(texto=None, usar_guardado=False):
+    pasta_script = Path(__file__).resolve().parent
+    arq_lista = pasta_script / "lista.txt"
+    if texto is None:
+        texto = ler_area_transferencia()
+    pacientes = extrair_pacientes(texto.lstrip("\ufeff")) if texto else []
+    origem = "censo copiado"
+    if not pacientes and usar_guardado:
+        pacientes, lido = censo_guardado()
+        if pacientes:
+            origem = f"último censo lido, de {lido:%d/%m às %H:%M}"
+        elif lido:
+            print(f"O último censo lido é de {lido:%d/%m às %H:%M}, velho demais para usar.")
+    if not pacientes and arq_lista.exists():
+        bruto = arq_lista.read_bytes()
+        try:
+            texto_lista = bruto.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            texto_lista = bruto.decode("cp1252", errors="replace")
+        pacientes = extrair_pacientes(texto_lista)
+        origem = "lista.txt"
+    if pacientes and not origem.startswith("último"):
+        try:
+            guardar_censo(pacientes)
+        except Exception:
+            pass
+    return pacientes, origem
+
+
+def escolher_no_console(itens):
+    """Mostra a lista numerada e devolve os números escolhidos (1, 2, ...)."""
+    for k, item in enumerate(itens, 1):
+        print(f"  {k}) {item}")
+    r = input("Quais quer baixar? Digite os números (ex: 1,3), T para todos, "
+              "ou só Enter para nenhum: ").strip().upper()
+    if r == "T":
+        return list(range(1, len(itens) + 1))
+    return [int(x) for x in re.findall(r"\d+", r) if 1 <= int(x) <= len(itens)]
+
+
+def main():
+    args = set(sys.argv[1:])
+    if "--trocar-senha" in args:
+        print("   ".join(f"{k}) {nome}" for k, (_, nome) in enumerate(SISTEMAS, 1)))
+        r = input("Qual senha quer trocar? ").strip()
+        if r.isdigit() and 1 <= int(r) <= len(SISTEMAS):
+            servico, nome = SISTEMAS[int(r) - 1]
+            obter_credenciais(servico, nome, trocar=True)
+        print("Pronto.")
+        return
+    executar("--so-exames" not in args, "--so-boletins" not in args)
+
+
+class JaRodando(Exception):
+    """Outra execução (manual ou a do meio-dia) já está rodando."""
+
+
+class Trava:
+    """Impede duas execuções ao mesmo tempo (por exemplo, a automática do meio-dia
+    começar enquanto você roda pela janela)."""
+
+    def __init__(self):
+        self.arq = PASTA_BASE / "_rodando.trava"
+
+    def __enter__(self):
+        PASTA_BASE.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                fd = os.open(self.arq, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, datetime.now().isoformat().encode())
+                os.close(fd)
+                return self
+            except FileExistsError:
+                try:
+                    idade = datetime.now().timestamp() - self.arq.stat().st_mtime
+                except OSError:
+                    continue
+                if idade < HORAS_TRAVA * 3600:
+                    raise JaRodando("o programa já está rodando (outra janela ou a execução do meio-dia). "
+                                    "Espere terminar e tente de novo.")
+                try:
+                    self.arq.unlink()  # sobra de uma execução que caiu
+                except OSError:
+                    pass
+        raise JaRodando("não consegui marcar que o programa está rodando")
+
+    def __exit__(self, *_):
+        try:
+            self.arq.unlink()
+        except OSError:
+            pass
+
+
+def executar(fazer_boletim, fazer_exames, texto_censo=None, perguntar=None, escolher=None,
+             abrir_pasta=True, automatico=False):
+    """Roda tudo. A janela (app_enfermaria.py) passa perguntar/escolher próprios;
+    no console são usados input() e getpass. automatico=True (meio-dia): não pergunta
+    nada, usa só senhas guardadas e o último censo lido. Devolve o resumo."""
+    if automatico:
+        perguntar = lambda sistema: None  # noqa: E731
+        escolher = lambda itens: None  # noqa: E731
+    with Trava():
+        return _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher,
+                         abrir_pasta, automatico)
+
+
+def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abrir_pasta, automatico):
+    escolher = escolher or escolher_no_console
+    pacientes, origem = carregar_pacientes(texto_censo, usar_guardado=automatico)
+    if not pacientes:
+        print("Não achei pacientes.\n"
+              "Abra a planilha do censo, aba CENSO, aperte Ctrl+A e Ctrl+C e rode de novo.\n"
+              "(ou escreva em lista.txt uma linha por paciente: NÚMERO NOME DD/MM/AAAA)")
+        return
+    print(f"{len(pacientes)} paciente(s) pendente(s) encontrados ({origem}).")
+
+    pastas = Pastas(PASTA_BASE)
+    pasta_erros = PASTA_BASE / "_erros"
+    cred = {}
+    for servico, nome in SISTEMAS:
+        if (servico == SERVICO_SISREG and fazer_boletim) or (servico != SERVICO_SISREG and fazer_exames):
+            cred[servico] = obter_credenciais(servico, nome, perguntar=perguntar)
+            if cred[servico] is None:
+                if automatico:
+                    print(f"{nome}: senha não guardada no computador, fica de fora. "
+                          "Rode uma vez pela janela e marque Guardar.")
+                else:
+                    print(f"{nome}: sem usuário e senha, este sistema fica de fora hoje.")
+    cred_sisreg, cred_lab, cred_lab2, cred_tc1, cred_img2 = (cred.get(sv) for sv, _ in SISTEMAS)
+
+    from playwright.sync_api import sync_playwright
+
+    resumo = {"boletins": 0, "boletins_antes": 0, "pacotes": 0, "devolvidos": [], "falhas": [],
+              "exames": 0, "conferir": [],
+              "imagens": 0, "sem_laudo": [],
+              "aguardando": [], "sem_exame": []}
+    pendencias = []
+    with sync_playwright() as pw:
+        nav = abrir_navegador(pw)
+        ctx = nav.new_context(viewport={"width": 1300, "height": 900}, locale="pt-BR",
+                              accept_downloads=True)
+        ctx.set_default_timeout(TEMPO_LIMITE_MS)
+
+        sis = None
+        if fazer_boletim and cred_sisreg:
+            sis = Sisreg(ctx.new_page(), *cred_sisreg)
+            print("Entrando no SISREG...")
+            try:
+                sis.login()
+            except Exception as e:
+                print(f"  SISREG: {e}")
+                resumo["falhas"].append(("SISREG", f"login falhou, nenhum boletim baixado ({e})"))
+                sis = None
+        labs = []
+        if fazer_exames:
+            for classe, c in ((LaborClinico, cred_lab), (ResultNet, cred_lab2)):
+                if not c:
+                    continue
+                lab = classe(ctx, *c)
+                print(f"Entrando no {lab.nome}...")
+                try:
+                    lab.login()
+                    labs.append(lab)
+                except Exception as e:
+                    print(f"  {lab.nome}: {e}")
+                    resumo["falhas"].append((lab.nome, f"login falhou, nenhum exame dele baixado ({e})"))
+        imagens = []
+        if fazer_exames:
+            for classe, c in ((Tzion, cred_tc1), (Dis, cred_img2)):
+                if not c:
+                    continue
+                fonte = classe(ctx, *c)
+                print(f"Entrando no {fonte.nome}...")
+                try:
+                    fonte.login()
+                    imagens.append(fonte)
+                except Exception as e:
+                    print(f"  {fonte.nome}: {e}")
+                    resumo["falhas"].append((fonte.nome, f"login falhou, nenhum exame de imagem dele baixado ({e})"))
+
+        diag_feito = False
+        for n, pac in enumerate(pacientes, 1):
+            rotulo = nome_curto(pac["nome"])
+            print(f"[{n}/{len(pacientes)}] {rotulo}")
+            pasta = pastas.do_paciente(pac)
+            reg = pastas.dados[pac["sisreg"]]
+
+            if sis and reg.get("boletim") == date.today().isoformat() and any(pasta.glob("*SISREG*.pdf")):
+                resumo["boletins_antes"] += 1
+                print("    boletim: já baixado hoje")
+            elif sis:
+                for tentativa in (1, 2):
+                    try:
+                        situacao, linha = sis.pesquisar(pac["sisreg"])
+                        if situacao is None:
+                            resumo["falhas"].append((rotulo, "boletim não encontrado no SISREG"))
+                            print("    boletim: NÃO ENCONTRADO")
+                        elif "DEVOLV" in situacao:
+                            resumo["devolvidos"].append(rotulo)
+                            print("    boletim: DEVOLVIDO, atualize e rode de novo")
+                        else:
+                            confere = sis.salvar_boletim(linha, pasta / f"{rotulo} SISREG.pdf",
+                                                         pac["sisreg"])
+                            resumo["boletins"] += 1
+                            reg["boletim"] = date.today().isoformat()
+                            pastas.salvar()
+                            if confere:
+                                print(f"    boletim: salvo ({situacao})")
+                            else:
+                                resumo["conferir"].append(rotulo)
+                                print(f"    boletim: salvo ({situacao}), mas o número SISREG "
+                                      "não aparece no PDF: confira")
+                        break
+                    except Exception as e:
+                        if tentativa == 1:
+                            try:
+                                sis.login()
+                            except Exception:
+                                pass
+                            continue
+                        msg = str(e).splitlines()[0][:150]
+                        resumo["falhas"].append((rotulo, f"boletim: {msg}"))
+                        print(f"    boletim: FALHOU ({msg})")
+                        pasta_erros.mkdir(exist_ok=True)
+                        try:
+                            sis.page.screenshot(path=str(pasta_erros / f"sisreg {n}.png"), full_page=True)
+                        except Exception:
+                            pass
+                        if not diag_feito:
+                            try:
+                                sis.diagnostico(pasta_erros / "_diagnostico.txt")
+                                diag_feito = True
+                            except Exception:
+                                pass
+
+            if labs:
+                try:
+                    pend, parcial = etapa_exames(labs, pac, pasta, reg)
+                    pastas.salvar()
+                    pendencias += pend
+                    resumo["exames"] += parcial["exames"]
+                    for chave in ("aguardando", "sem_exame", "falhas"):
+                        resumo[chave] += parcial[chave]
+                    if parcial["falhas"]:
+                        pasta_erros.mkdir(exist_ok=True)
+                        for lab in labs:
+                            try:
+                                lab.page.screenshot(path=str(pasta_erros / f"{lab.nome} {n}.png"),
+                                                    full_page=True)
+                            except Exception:
+                                pass
+                except Exception as e:
+                    msg = str(e).splitlines()[0][:150]
+                    resumo["falhas"].append((rotulo, f"exames: {msg}"))
+                    print(f"    exames: FALHOU ({msg})")
+
+            if imagens:
+                try:
+                    parcial = etapa_imagens(imagens, pac, pasta)
+                    resumo["imagens"] += parcial["imagens"]
+                    resumo["sem_laudo"] += parcial["sem_laudo"]
+                    resumo["falhas"] += parcial["falhas"]
+                    if parcial["falhas"]:
+                        pasta_erros.mkdir(exist_ok=True)
+                        for fonte in imagens:
+                            try:
+                                fonte.page.screenshot(path=str(pasta_erros / f"{fonte.nome} {n}.png"),
+                                                      full_page=True)
+                            except Exception:
+                                pass
+                except Exception as e:
+                    msg = str(e).splitlines()[0][:150]
+                    resumo["falhas"].append((rotulo, f"imagem: {msg}"))
+                    print(f"    imagem: FALHOU ({msg})")
+
+        # ---------------------------------------- exames antigos: você escolhe
+        if labs and pendencias:
+            print("\n======= EXAMES COM MAIS DE %d DIAS (não baixados) =======" % DIAS_AUTOMATICO)
+            itens = [f"{nome_curto(pac['nome'])}: pedido de {ped['entrada']:%d/%m/%Y} "
+                     f"({idade} dias, {ped['fonte'].nome})" for pac, _, ped, idade in pendencias]
+            escolhidos = escolher(itens)
+            if escolhidos is None:  # execução automática: ninguém para responder
+                for item in itens:
+                    print(f"  {item}")
+                print("  Ficam para você escolher quando rodar pela janela.")
+                escolhidos = []
+            else:
+                if not escolhidos:
+                    print("  nenhum escolhido para baixar")
+                for k, (pac, _, ped, _) in enumerate(pendencias, 1):
+                    if k not in escolhidos:  # você disse que não quer: não pergunta de novo
+                        registrar_exame(pastas.dados[pac["sisreg"]], ped["fonte"], ped, recusado=True)
+                pastas.salvar()
+            for k in escolhidos:
+                pac, pasta, ped, _ = pendencias[k - 1]
+                try:
+                    lab = ped["fonte"]
+                    salvos, falhas = com_nova_tentativa(lab, lambda: lab.baixar_pedido(pac, pasta, ped))
+                    if salvos and not falhas:
+                        registrar_exame(pastas.dados[pac["sisreg"]], lab, ped)
+                        pastas.salvar()
+                    resumo["exames"] += len(salvos)
+                    print(f"  {itens[k - 1]}: salvo ({len(salvos)} laudo(s))" if salvos
+                          else f"  {itens[k - 1]}: sem resultado")
+                except OutroPaciente:
+                    print(f"  {itens[k - 1]}: não era este paciente (data de nascimento diferente)")
+                except Exception as e:
+                    print(f"  {itens[k - 1]}: FALHOU ({str(e).splitlines()[0][:150]})")
+        nav.close()
+
+    # ---------------------------------------- pacote da atualização diária (CRUE)
+    for pac in pacientes:
+        reg = pastas.dados.get(pac["sisreg"], {})
+        pasta = PASTA_BASE / reg.get("pasta", "")
+        if not reg.get("pasta") or not pasta.is_dir():
+            continue
+        try:
+            if montar_pacote(pasta, nome_curto(pac["nome"]), reg):
+                resumo["pacotes"] += 1
+        except Exception as e:
+            resumo["falhas"].append((nome_curto(pac["nome"]), f"pacote CRUE: {str(e).splitlines()[0][:150]}"))
+
+    removidas = pastas.limpar_antigas()
+
+    print("\n================ RESUMO ================")
+    if fazer_boletim:
+        print(f"Boletins salvos: {resumo['boletins']}   Já baixados hoje: {resumo['boletins_antes']}"
+              f"   Devolvidos: {len(resumo['devolvidos'])}")
+        for r in resumo["devolvidos"]:
+            print(f"  DEVOLVIDO   {r}")
+        for r in resumo["conferir"]:
+            print(f"  CONFERIR    {r} (número SISREG não aparece no boletim salvo)")
+    if fazer_exames:
+        print(f"Laudos de laboratório salvos: {resumo['exames']}")
+        for r in resumo["aguardando"]:
+            print(f"  SEM RESULTADO AINDA  {r}")
+        for r in resumo["sem_exame"]:
+            print(f"  SEM PEDIDO NO LAB    {r}")
+        print(f"Exames de imagem salvos: {resumo['imagens']}")
+        for r in resumo["sem_laudo"]:
+            print(f"  IMAGEM SEM LAUDO     {r}")
+    print(f"Pacotes da atualização CRUE prontos: {resumo['pacotes']} (só de quem tem o boletim de hoje)")
+    for r, motivo in resumo["falhas"]:
+        print(f"  FALHA       {r}: {motivo}")
+    if removidas:
+        print(f"Pastas enviadas para a Lixeira (mais de {DIAS_FORA_PARA_APAGAR} dias fora do censo): "
+              + ", ".join(removidas))
+    print(f"\nPasta: {PASTA_BASE}")
+    if resumo["falhas"]:
+        print(f"As imagens em {pasta_erros} mostram a tela na hora da falha. "
+              "Apague depois de olhar (têm dados de paciente).")
+    if abrir_pasta:
+        try:
+            os.startfile(str(PASTA_BASE))  # abre a pasta no Windows
+        except Exception:
+            pass
+    return resumo
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrompido.")
+    except Exception as e:
+        print(f"\nERRO: {e}")

@@ -1,0 +1,640 @@
+# -*- coding: utf-8 -*-
+"""
+Janela do programa da enfermaria (boletins SISREG, laboratório e imagem).
+
+Abra com dois cliques em "Abrir Programa Enfermaria.bat" (ou no atalho da área de
+trabalho que o instalar.bat cria). Todo o trabalho continua em programa_enfermaria.py;
+esta janela só mostra os botões, o andamento e pede senha/escolhas quando precisa.
+"""
+
+import base64
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+from datetime import datetime
+from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import programa_enfermaria as prog  # noqa: E402
+import atualizador  # noqa: E402
+
+COR_TOPO = "#0F4C5C"
+COR_TOPO_TEXTO = "#FFFFFF"
+COR_FUNDO = "#F4F6F8"
+COR_OK = "#1B7F3B"
+COR_AVISO = "#B35C00"
+COR_ERRO = "#C0262D"
+NOME_TAREFA = "Enfermaria UPA meio-dia"
+HORA_AUTOMATICA = "12:00"
+
+
+# ---------------------------------------------------------------- horário automático
+def _powershell(script):
+    codigo = base64.b64encode(script.encode("utf-16-le")).decode()
+    return subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", codigo],
+                          capture_output=True, text=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _aspas(txt):
+    return "'" + str(txt).replace("'", "''") + "'"
+
+
+def tarefa_existe():
+    if os.name != "nt":
+        return False
+    r = subprocess.run(["schtasks", "/Query", "/TN", NOME_TAREFA], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return r.returncode == 0
+
+
+def agendar(ligar=True):
+    """Cria (ou apaga) no Agendador de Tarefas do Windows a execução diária automática.
+    Roda com o seu usuário, só quando ele estiver conectado. Devolve (ok, mensagem)."""
+    if os.name != "nt":
+        return False, "O horário automático só funciona no Windows."
+    if not ligar:
+        r = _powershell(f"Unregister-ScheduledTask -TaskName {_aspas(NOME_TAREFA)} -Confirm:$false")
+        return r.returncode == 0, (r.stderr or "").strip()
+    exe = Path(sys.executable)
+    janela = exe.with_name("pythonw.exe")
+    exe = janela if janela.exists() else exe
+    script = Path(__file__).resolve()
+    argumento = '"' + str(script) + '" --automatico'
+    ps = f"""
+$ErrorActionPreference = 'Stop'
+$a = New-ScheduledTaskAction -Execute {_aspas(exe)} -Argument {_aspas(argumento)} `
+     -WorkingDirectory {_aspas(script.parent)}
+$t = New-ScheduledTaskTrigger -Daily -At {_aspas(HORA_AUTOMATICA)}
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+     -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+Register-ScheduledTask -TaskName {_aspas(NOME_TAREFA)} -Action $a -Trigger $t -Settings $s `
+     -Description 'Baixa boletins SISREG e exames dos pendentes' -Force | Out-Null
+"""
+    r = _powershell(ps)
+    return r.returncode == 0, (r.stderr or "").strip()
+
+
+class SaidaParaFila:
+    """Tudo que o programa 'imprime' vai para a janela."""
+
+    def __init__(self, fila):
+        self.fila = fila
+
+    def write(self, texto):
+        if texto:
+            self.fila.put(("log", texto))
+
+    def flush(self):
+        pass
+
+
+class App:
+    def __init__(self, root, automatico=False):
+        self.root = root
+        self.automatico = automatico
+        self.fila = queue.Queue()
+        self.rodando = False
+        self.texto_censo = None
+        sys.stdout = SaidaParaFila(self.fila)
+        sys.stderr = SaidaParaFila(self.fila)
+
+        root.title("Enfermaria UPA: boletins e exames")
+        root.geometry("900x660")
+        root.minsize(720, 520)
+        root.configure(bg=COR_FUNDO)
+
+        estilo = ttk.Style()
+        try:
+            estilo.theme_use("clam")
+        except tk.TclError:
+            pass
+        estilo.configure("TFrame", background=COR_FUNDO)
+        estilo.configure("TLabel", background=COR_FUNDO, font=("Segoe UI", 10))
+        estilo.configure("Passo.TLabel", font=("Segoe UI", 10, "bold"))
+        estilo.configure("Status.TLabel", font=("Segoe UI", 10))
+        estilo.configure("TButton", font=("Segoe UI", 10), padding=(12, 6))
+        estilo.configure("Principal.TButton", font=("Segoe UI", 11, "bold"), padding=(16, 8),
+                         foreground="#FFFFFF", background=COR_TOPO)
+        estilo.map("Principal.TButton", background=[("disabled", "#9AB3BA"), ("active", "#13627A")])
+        estilo.configure("TCheckbutton", background=COR_FUNDO)
+        estilo.configure("TRadiobutton", background=COR_FUNDO)
+        estilo.configure("Horizontal.TProgressbar", troughcolor="#DDE3E7", background="#2A8C82",
+                         bordercolor="#DDE3E7", lightcolor="#2A8C82", darkcolor="#2A8C82")
+
+        # ---- topo
+        topo = tk.Frame(root, bg=COR_TOPO)
+        topo.pack(fill="x")
+        tk.Label(topo, text=f"versão {prog.VERSAO}", bg=COR_TOPO, fg="#CFE3E8",
+                 font=("Segoe UI", 9)).place(relx=1.0, x=-18, y=14, anchor="ne")
+        tk.Label(topo, text="Enfermaria UPA", bg=COR_TOPO, fg=COR_TOPO_TEXTO,
+                 font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=18, pady=(12, 0))
+        tk.Label(topo, text="Boletins SISREG, laboratório e exames de imagem de cada paciente pendente",
+                 bg=COR_TOPO, fg="#CFE3E8", font=("Segoe UI", 10)).pack(anchor="w", padx=18, pady=(0, 12))
+
+        # ---- rodapé (empacotado antes do corpo para nunca sumir quando a janela é pequena)
+        rodape = ttk.Frame(root, padding=(18, 0, 18, 12))
+        rodape.pack(side="bottom", fill="x")
+        ttk.Button(rodape, text="Abrir pasta dos pacientes", command=self.abrir_pasta).pack(side="left")
+        self.bt_senha = ttk.Button(rodape, text="Trocar senha", command=self.trocar_senha)
+        self.bt_senha.pack(side="left", padx=8)
+        self.bt_atualizar = ttk.Button(rodape, text="Atualizar programa", command=self.janela_atualizar)
+        self.bt_atualizar.pack(side="left")
+        self.var_auto = tk.BooleanVar(value=tarefa_existe())
+        ttk.Checkbutton(rodape, text=f"Rodar sozinho todo dia às {HORA_AUTOMATICA}",
+                        variable=self.var_auto, command=self.mudar_horario).pack(side="left", padx=8)
+        ttk.Label(rodape, text=f"Pasta: {prog.PASTA_BASE}", foreground="#5B6670").pack(side="right")
+
+        corpo = ttk.Frame(root, padding=(18, 12, 18, 8))
+        corpo.pack(fill="both", expand=True)
+
+        # ---- passo 1: censo
+        ttk.Label(corpo, text="1. Na planilha do censo, aba CENSO, aperte Ctrl+A e depois Ctrl+C",
+                  style="Passo.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        linha_censo = ttk.Frame(corpo)
+        linha_censo.grid(row=1, column=0, columnspan=3, sticky="we", pady=(4, 12))
+        self.lbl_censo = ttk.Label(linha_censo, text="Censo ainda não lido.", style="Status.TLabel")
+        self.lbl_censo.pack(side="left")
+        self.bt_ler = ttk.Button(linha_censo, text="Ler censo copiado", command=self.ler_censo)
+        self.bt_ler.pack(side="right")
+
+        # ---- passo 2: botões
+        ttk.Label(corpo, text="2. Escolha o que baixar", style="Passo.TLabel").grid(
+            row=2, column=0, columnspan=3, sticky="w")
+        botoes = ttk.Frame(corpo)
+        botoes.grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 12))
+        self.bt_tudo = ttk.Button(botoes, text="Baixar tudo", style="Principal.TButton",
+                                  command=lambda: self.iniciar(True, True))
+        self.bt_bol = ttk.Button(botoes, text="Só boletins SISREG", command=lambda: self.iniciar(True, False))
+        self.bt_ex = ttk.Button(botoes, text="Só exames (laboratório e imagem)",
+                                command=lambda: self.iniciar(False, True))
+        for b in (self.bt_tudo, self.bt_bol, self.bt_ex):
+            b.pack(side="left", padx=(0, 8))
+
+        # ---- andamento
+        self.lbl_status = ttk.Label(corpo, text="Pronto para começar.", style="Status.TLabel", wraplength=840)
+        self.lbl_status.grid(row=4, column=0, columnspan=3, sticky="w")
+        self.barra = ttk.Progressbar(corpo, mode="determinate")
+        self.barra.grid(row=5, column=0, columnspan=3, sticky="we", pady=(4, 8))
+
+        # ---- registro
+        quadro = ttk.Frame(corpo)
+        quadro.grid(row=6, column=0, columnspan=3, sticky="nsew")
+        self.log = tk.Text(quadro, wrap="word", height=12, font=("Consolas", 10), bg="#FFFFFF", relief="solid",
+                           borderwidth=1, padx=8, pady=6, state="disabled")
+        rolagem = ttk.Scrollbar(quadro, command=self.log.yview)
+        self.log.configure(yscrollcommand=rolagem.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        rolagem.pack(side="right", fill="y")
+        self.log.tag_configure("ok", foreground=COR_OK)
+        self.log.tag_configure("aviso", foreground=COR_AVISO)
+        self.log.tag_configure("erro", foreground=COR_ERRO)
+        self.log.tag_configure("titulo", font=("Consolas", 10, "bold"))
+
+        corpo.columnconfigure(0, weight=1)
+        corpo.rowconfigure(6, weight=1)
+
+        root.protocol("WM_DELETE_WINDOW", self.fechar)
+        if automatico:
+            root.iconify()  # fica só na barra de tarefas, sem atrapalhar
+        else:
+            self.ler_censo(silencioso=True)
+        self.root.after(100, self.processar_fila)
+        # ao abrir: confere se há versão nova (a execução automática espera essa conferência)
+        threading.Thread(target=self.conferir_versao, daemon=True).start()
+
+    # ------------------------------------------------------------ censo
+    def ler_censo(self, silencioso=False):
+        try:
+            texto = self.root.clipboard_get()
+        except tk.TclError:
+            texto = ""
+        pacientes, origem = prog.carregar_pacientes(texto)
+        self.texto_censo = texto
+        if pacientes:
+            self.lbl_censo.configure(text=f"{len(pacientes)} paciente(s) pendente(s) encontrados ({origem}).",
+                                     foreground=COR_OK)
+        else:
+            self.lbl_censo.configure(text="Nenhum paciente encontrado. Copie a aba CENSO (Ctrl+A, Ctrl+C) "
+                                          "e clique em Ler censo copiado.", foreground=COR_AVISO)
+            if not silencioso:
+                messagebox.showwarning("Censo", "Não achei pacientes pendentes no que foi copiado.\n\n"
+                                       "Na planilha do censo, aba CENSO, aperte Ctrl+A e Ctrl+C.")
+        return pacientes
+
+    # ------------------------------------------------------------ execução
+    def iniciar_automatico(self):
+        """Execução do meio-dia: usa o censo copiado, se houver, ou o último censo lido."""
+        try:
+            texto = self.root.clipboard_get()
+        except tk.TclError:
+            texto = ""
+        self.texto_censo = texto
+        self.lbl_censo.configure(text=f"Execução automática das {HORA_AUTOMATICA}.", foreground=COR_OK)
+        self.comecar(True, True, len(prog.censo_guardado()[0]) or 1)
+
+    def iniciar(self, fazer_boletim, fazer_exames):
+        if self.rodando:
+            return
+        pacientes = self.ler_censo()
+        if not pacientes:
+            return
+        self.comecar(fazer_boletim, fazer_exames, len(pacientes))
+
+    def comecar(self, fazer_boletim, fazer_exames, quantos):
+        self.rodando = True
+        for b in (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_ler, self.bt_senha, self.bt_atualizar):
+            b.state(["disabled"])
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+        self.barra.configure(value=0, maximum=quantos)
+        self.lbl_status.configure(text="Entrando nos sistemas...", foreground="")
+        texto = self.texto_censo
+        threading.Thread(target=self.trabalho, args=(fazer_boletim, fazer_exames, texto),
+                         daemon=True).start()
+
+    def trabalho(self, fazer_boletim, fazer_exames, texto):
+        resumo = None
+        try:
+            resumo = prog.executar(fazer_boletim, fazer_exames, texto_censo=texto,
+                                   perguntar=self.perguntar_da_tarefa,
+                                   escolher=self.escolher_da_tarefa, abrir_pasta=False,
+                                   automatico=self.automatico)
+        except prog.JaRodando as e:
+            print(f"\n{e}")
+            if self.automatico:
+                os._exit(0)  # a outra execução já está cuidando de tudo
+        except Exception as e:
+            print(f"\nERRO: {e}")
+        self.fila.put(("fim", resumo))
+
+    def esperar_janela(self, tipo, dado):
+        """Chamado pela tarefa em segundo plano: pede algo à janela e espera a resposta."""
+        pronto, caixa = threading.Event(), {}
+        self.fila.put((tipo, dado, pronto, caixa))
+        pronto.wait()
+        return caixa.get("resposta")
+
+    def perguntar_da_tarefa(self, sistema):
+        return self.esperar_janela("senha", sistema)
+
+    def escolher_da_tarefa(self, itens):
+        return self.esperar_janela("escolha", itens) or []
+
+    def processar_fila(self):
+        try:
+            while True:
+                item = self.fila.get_nowait()
+                tipo = item[0]
+                if tipo == "log":
+                    self.escrever(item[1])
+                elif tipo in ("senha", "escolha"):
+                    _, dado, pronto, caixa = item
+                    try:
+                        if tipo == "senha":
+                            caixa["resposta"] = self.dialogo_senha(dado)
+                        else:
+                            caixa["resposta"] = self.dialogo_escolha(dado)
+                    finally:
+                        pronto.set()
+                elif tipo == "fim":
+                    self.terminar(item[1])
+                elif tipo == "versao":
+                    self.oferecer_versao(item[1])
+        except queue.Empty:
+            pass
+        self.root.after(100, self.processar_fila)
+
+    def escrever(self, texto):
+        self.log.configure(state="normal")
+        for linha in texto.splitlines(keepends=True):
+            tag = ()
+            m = re.match(r"\[(\d+)/(\d+)\]\s*(.*)", linha)
+            if m:
+                tag = ("titulo",)
+                self.barra.configure(maximum=int(m.group(2)), value=int(m.group(1)) - 1)
+                self.lbl_status.configure(text=f"Paciente {m.group(1)} de {m.group(2)}: {m.group(3).strip()}")
+            elif re.search(r"FALH|ERRO|não consegui|não abri", linha, re.I):
+                tag = ("erro",)
+            elif re.search(r"DEVOLVIDO|SEM LAUDO|SEM RESULTADO|sem resultado|sem laudo|CONFERIR|"
+                           r"decidir|NÃO ENCONTRADO|fica de fora", linha):
+                tag = ("aviso",)
+            elif re.search(r"\bsalv[oa]s?\b|prontos?:", linha, re.I):
+                tag = ("ok",)
+            elif linha.startswith("====") or "RESUMO" in linha:
+                tag = ("titulo",)
+            self.log.insert("end", linha, tag)
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def terminar(self, resumo):
+        self.rodando = False
+        for b in (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_ler, self.bt_senha, self.bt_atualizar):
+            b.state(["!disabled"])
+        self.barra.configure(value=self.barra["maximum"])
+        if resumo is None:
+            self.lbl_status.configure(text="Não terminou. Veja o registro abaixo.", foreground=COR_ERRO)
+            self.root.title("Enfermaria UPA: não terminou, veja o registro")
+            return
+        partes = [f"{resumo['boletins']} boletim(ns)", f"{resumo['exames']} laudo(s) de laboratório",
+                  f"{resumo['imagens']} exame(s) de imagem"]
+        falhas = len(resumo["falhas"])
+        if resumo.get("pacotes"):
+            partes.append(f"{resumo['pacotes']} pacote(s) da CRUE")
+        texto = f"Pronto às {datetime.now():%H:%M}: " + ", ".join(partes) + "."
+        if falhas:
+            texto += f" {falhas} falha(s), veja o resumo abaixo."
+        self.lbl_status.configure(text=texto, foreground=COR_ERRO if falhas else COR_OK)
+        self.root.title(f"Enfermaria UPA: pronto às {datetime.now():%H:%M}")
+
+    # ------------------------------------------------------------ diálogos
+    def dialogo_base(self, titulo):
+        janela = tk.Toplevel(self.root)
+        janela.title(titulo)
+        janela.configure(bg=COR_FUNDO)
+        janela.transient(self.root)
+        janela.resizable(False, False)
+        janela.withdraw()
+        janela.after(0, lambda: self.centralizar(janela))
+        return janela
+
+    def centralizar(self, janela):
+        """Mostra o diálogo no meio da janela principal."""
+        janela.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - janela.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - janela.winfo_reqheight()) // 3
+        janela.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        janela.deiconify()
+        janela.lift()
+        try:
+            janela.grab_set()   # só depois de aparecer, senão o Tk recusa
+        except tk.TclError:
+            pass
+
+    def dialogo_senha(self, sistema):
+        """Pede usuário e senha. Devolve (usuario, senha, guardar) ou None."""
+        janela = self.dialogo_base(f"Entrar no {sistema}")
+        resposta = {}
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill="both")
+        ttk.Label(quadro, text=f"Usuário e senha do {sistema}", style="Passo.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ttk.Label(quadro, text="Usuário").grid(row=1, column=0, sticky="w")
+        usuario = ttk.Entry(quadro, width=32)
+        usuario.grid(row=1, column=1, pady=3)
+        ttk.Label(quadro, text="Senha").grid(row=2, column=0, sticky="w")
+        senha = ttk.Entry(quadro, width=32, show="•")
+        senha.grid(row=2, column=1, pady=3)
+        guardar = tk.BooleanVar(value=True)
+        ttk.Checkbutton(quadro, text="Guardar neste computador (cofre de senhas do Windows)",
+                        variable=guardar).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        def ok(_=None):
+            if usuario.get().strip() and senha.get():
+                resposta["r"] = (usuario.get().strip(), senha.get(), guardar.get())
+                janela.destroy()
+
+        linha = ttk.Frame(quadro)
+        linha.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        ttk.Button(linha, text="Pular este sistema", command=janela.destroy).pack(side="right")
+        ttk.Button(linha, text="Entrar", style="Principal.TButton", command=ok).pack(side="right", padx=8)
+        janela.bind("<Return>", ok)
+        usuario.focus_set()
+        self.root.wait_window(janela)
+        return resposta.get("r")
+
+    def dialogo_escolha(self, itens):
+        """Exames com mais de 5 dias: a pessoa marca quais quer baixar. Devolve [1, 3, ...]."""
+        janela = self.dialogo_base("Exames antigos")
+        janela.resizable(True, True)
+        resposta = {"r": []}
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill="both", expand=True)
+        ttk.Label(quadro, text=f"Estes exames têm mais de {prog.DIAS_AUTOMATICO} dias e não foram baixados.\n"
+                               "Marque os que quer baixar:", style="Passo.TLabel").pack(anchor="w")
+
+        area = tk.Canvas(quadro, bg=COR_FUNDO, highlightthickness=0, height=min(320, 30 * len(itens) + 10),
+                         width=560)
+        rolagem = ttk.Scrollbar(quadro, command=area.yview)
+        lista = ttk.Frame(area)
+        lista.bind("<Configure>", lambda e: area.configure(scrollregion=area.bbox("all")))
+        area.create_window((0, 0), window=lista, anchor="nw")
+        area.configure(yscrollcommand=rolagem.set)
+        area.pack(side="left", fill="both", expand=True, pady=10)
+        if len(itens) > 10:
+            rolagem.pack(side="left", fill="y", pady=10)
+        marcas = []
+        for item in itens:
+            v = tk.BooleanVar(value=False)
+            ttk.Checkbutton(lista, text=item, variable=v).pack(anchor="w", pady=2)
+            marcas.append(v)
+
+        def baixar():
+            resposta["r"] = [k for k, v in enumerate(marcas, 1) if v.get()]
+            janela.destroy()
+
+        linha = ttk.Frame(janela, padding=(18, 0, 18, 14))
+        linha.pack(fill="x")
+        ttk.Button(linha, text="Marcar todos", command=lambda: [v.set(True) for v in marcas]).pack(side="left")
+        ttk.Button(linha, text="Baixar marcados", style="Principal.TButton", command=baixar).pack(side="right")
+        ttk.Button(linha, text="Nenhum", command=janela.destroy).pack(side="right", padx=8)
+        self.root.wait_window(janela)
+        return resposta["r"]
+
+    def trocar_senha(self):
+        janela = self.dialogo_base("Trocar senha")
+        escolha = tk.IntVar(value=0)
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill="both")
+        ttk.Label(quadro, text="De qual sistema?", style="Passo.TLabel").pack(anchor="w", pady=(0, 8))
+        for k, (_, nome) in enumerate(prog.SISTEMAS):
+            ttk.Radiobutton(quadro, text=nome, variable=escolha, value=k).pack(anchor="w", pady=2)
+
+        def seguir():
+            janela.destroy()
+            servico, nome = prog.SISTEMAS[escolha.get()]
+            r = prog.obter_credenciais(servico, nome, trocar=True, perguntar=self.dialogo_senha)
+            if r:
+                messagebox.showinfo("Trocar senha", f"Senha do {nome} atualizada.")
+
+        ttk.Button(quadro, text="Continuar", style="Principal.TButton", command=seguir).pack(
+            anchor="e", pady=(12, 0))
+
+    # ------------------------------------------------------------ atualização
+    def conferir_versao(self):
+        """Roda em segundo plano ao abrir. Sem configuração ou sem internet, não faz nada."""
+        manifesto = None
+        if atualizador.configurado():
+            try:
+                manifesto = atualizador.procurar()
+            except Exception as e:
+                print(f"(Não consegui procurar atualização: {e})")
+        self.fila.put(("versao", manifesto))
+
+    def oferecer_versao(self, manifesto):
+        if self.automatico:
+            if manifesto:
+                try:
+                    atualizador.baixar_e_aplicar(manifesto)
+                    atualizador.reiniciar(["--automatico"])  # roda o meio-dia já na versão nova
+                except Exception as e:
+                    print(f"(Atualização automática falhou, sigo na versão atual: {e})")
+            self.root.after(500, self.iniciar_automatico)
+            return
+        if not manifesto or self.rodando:
+            return
+        novidades = (manifesto.get("novidades") or "").strip()
+        if messagebox.askyesno("Atualização", f"Tem versão nova do programa ({manifesto['versao']})."
+                               + (f"\n\nO que mudou:\n{novidades}" if novidades else "")
+                               + "\n\nAtualizar agora? Leva poucos segundos e o programa abre de novo."):
+            self.aplicar_versao(lambda: atualizador.baixar_e_aplicar(manifesto))
+
+    def aplicar_versao(self, acao):
+        if self.rodando:
+            messagebox.showinfo("Atualização", "Espere terminar o que está baixando e tente de novo.")
+            return
+        try:
+            self.root.configure(cursor="watch")
+            self.root.update()
+            versao = acao()
+        except Exception as e:
+            self.root.configure(cursor="")
+            messagebox.showerror("Atualização", f"Não deu para atualizar:\n\n{e}")
+            return
+        messagebox.showinfo("Atualização", f"Programa atualizado para a versão {versao}. Ele vai abrir de novo.")
+        atualizador.reiniciar()
+
+    def janela_atualizar(self):
+        janela = self.dialogo_base("Atualizar programa")
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill="both")
+        ttk.Label(quadro, text=f"Versão instalada: {prog.VERSAO}", style="Passo.TLabel").pack(anchor="w")
+        cfg = atualizador.ler_config()
+        estado = (f"Busca versões novas em {cfg['repo']} (GitHub)." if atualizador.configurado()
+                  else "Ainda não está ligado ao GitHub. Clique em Configurar GitHub.")
+        ttk.Label(quadro, text=estado, wraplength=420).pack(anchor="w", pady=(6, 12))
+
+        def procurar():
+            if not atualizador.configurado():
+                messagebox.showinfo("Atualização", "Primeiro clique em Configurar GitHub.", parent=janela)
+                return
+            try:
+                manifesto = atualizador.procurar()
+            except Exception as e:
+                messagebox.showerror("Atualização", str(e), parent=janela)
+                return
+            if not manifesto:
+                messagebox.showinfo("Atualização", "Você já está na versão mais nova.", parent=janela)
+                return
+            janela.destroy()
+            self.oferecer_versao(manifesto)
+
+        def configurar():
+            janela.destroy()
+            self.configurar_github()
+
+        def por_arquivo():
+            from tkinter import filedialog
+            caminho = filedialog.askopenfilename(
+                parent=janela, title="Escolha o arquivo da atualização",
+                initialdir=str(Path.home() / "Downloads"), filetypes=[("Atualização", "*.zip")])
+            if caminho:
+                janela.destroy()
+                self.aplicar_versao(lambda: atualizador.aplicar_arquivo(caminho))
+
+        linha = ttk.Frame(quadro)
+        linha.pack(fill="x")
+        ttk.Button(linha, text="Procurar versão nova", style="Principal.TButton", command=procurar).pack(side="left")
+        ttk.Button(linha, text="Configurar GitHub", command=configurar).pack(side="left", padx=8)
+        ttk.Button(linha, text="Usar arquivo .zip", command=por_arquivo).pack(side="left")
+
+    def configurar_github(self):
+        janela = self.dialogo_base("Configurar GitHub")
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill="both")
+        ttk.Label(quadro, text="Onde o programa busca as versões novas", style="Passo.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        cfg = atualizador.ler_config() or {}
+        ttk.Label(quadro, text="Repositório").grid(row=1, column=0, sticky="w")
+        repo = ttk.Entry(quadro, width=40)
+        repo.insert(0, cfg.get("repo", ""))
+        repo.grid(row=1, column=1, pady=3)
+        ttk.Label(quadro, text="Chave de leitura").grid(row=2, column=0, sticky="w")
+        chave = ttk.Entry(quadro, width=40, show="•")
+        chave.grid(row=2, column=1, pady=3)
+        ttk.Label(quadro, text="Ex.: seu-usuario/programa-enfermaria. A chave fica no cofre de senhas do Windows.",
+                  foreground="#5B6670", wraplength=440).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        def salvar(_=None):
+            try:
+                atualizador.configurar(repo.get(), chave.get())
+                atualizador.procurar()  # testa a chave e o repositório na hora
+            except Exception as e:
+                messagebox.showerror("Configurar GitHub", str(e), parent=janela)
+                return
+            janela.destroy()
+            messagebox.showinfo("Configurar GitHub", "Pronto. O programa vai procurar versões novas sempre que abrir.")
+
+        ttk.Button(quadro, text="Salvar e testar", style="Principal.TButton", command=salvar).grid(
+            row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        janela.bind("<Return>", salvar)
+        repo.focus_set()
+
+    # ------------------------------------------------------------ outros
+    def mudar_horario(self):
+        ligar = self.var_auto.get()
+        ok, erro = agendar(ligar)
+        if not ok:
+            self.var_auto.set(not ligar)
+            messagebox.showerror("Horário automático", f"Não consegui mudar o horário automático.\n\n{erro[:400]}")
+        elif ligar:
+            messagebox.showinfo("Horário automático",
+                                f"Pronto. Todo dia às {HORA_AUTOMATICA} o programa abre sozinho, minimizado, "
+                                "e baixa tudo.\n\nO computador precisa estar ligado e com o seu usuário "
+                                "do Windows aberto. As senhas precisam estar guardadas.")
+
+    def abrir_pasta(self):
+        prog.PASTA_BASE.mkdir(parents=True, exist_ok=True)
+        try:
+            os.startfile(str(prog.PASTA_BASE))
+        except Exception:
+            messagebox.showinfo("Pasta", str(prog.PASTA_BASE))
+
+    def fechar(self):
+        if self.rodando and not messagebox.askyesno(
+                "Sair", "O programa ainda está baixando. Quer parar e fechar mesmo assim?"):
+            return
+        self.root.destroy()
+        os._exit(0)
+
+
+def main():
+    if "--agendar" in sys.argv or "--desagendar" in sys.argv:  # usado pelo instalar.bat
+        ligar = "--agendar" in sys.argv
+        ok, erro = agendar(ligar)
+        print(("Horário automático " + ("criado" if ligar else "removido")) if ok
+              else f"Não consegui mudar o horário automático: {erro}")
+        return
+    root = tk.Tk()
+    try:
+        root.tk.call("tk", "scaling", root.winfo_fpixels("1i") / 72)
+    except tk.TclError:
+        pass
+    App(root, automatico="--automatico" in sys.argv)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as erro:  # sem console (pyw): mostra o erro numa janela
+        try:
+            messagebox.showerror("Enfermaria UPA", f"O programa não abriu:\n\n{erro}")
+        except Exception:
+            raise

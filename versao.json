@@ -1,0 +1,22 @@
+{
+ "versao": "2026.12.02",
+ "novidades": "Primeira versão com atualização automática pelo GitHub.",
+ "pip": [
+  "playwright",
+  "keyring",
+  "send2trash",
+  "pypdf"
+ ],
+ "arquivos": {
+  "Abrir Programa Enfermaria.bat": "00a3103d53b81db2d9da76bf248050b46c6bb1ef36ee63ef1abe5a0fa4151292",
+  "LEIA-ME.md": "e91029d8709530f79fd14d126ae82c43a8e052de35846d828bd14d9900ba9e1c",
+  "app_enfermaria.py": "6bfeb49f162a46fac778ea8846a65fb522ca53cfae8bd3a8cbb32f865bb56be8",
+  "atualizador.py": "872926aef9cb0623e3accb41e45d29482407e22037b33f2a829032d804863fc7",
+  "baixar-boletins.bat": "06ceb27a262428a71e742d6b616cf009eae13e664562ce3b8bf1aefacd16d1cf",
+  "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
+  "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
+  "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
+  "programa_enfermaria.py": "97feb4fd0666c867d617f855004be45f92e23d90bdc40643bfa9b55dc222a8ff",
+  "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
+ }
+}
