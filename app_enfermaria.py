@@ -265,7 +265,8 @@ class App:
             resumo = prog.executar(fazer_boletim, fazer_exames, texto_censo=texto,
                                    perguntar=self.perguntar_da_tarefa,
                                    escolher=self.escolher_da_tarefa, abrir_pasta=False,
-                                   automatico=self.automatico)
+                                   automatico=self.automatico,
+                                   andamento=lambda k, t, txt: self.fila.put(("progresso", k, t, txt)))
         except prog.JaRodando as e:
             print(f"\n{e}")
             if self.automatico:
@@ -305,6 +306,10 @@ class App:
                         pronto.set()
                 elif tipo == "fim":
                     self.terminar(item[1])
+                elif tipo == "progresso":
+                    _, k, total, texto = item
+                    self.barra.configure(maximum=total, value=k)
+                    self.lbl_status.configure(text=f"Andamento: {k} de {total} (último: {texto})")
                 elif tipo == "versao":
                     self.oferecer_versao(item[1])
         except queue.Empty:

@@ -31,7 +31,7 @@ Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO
 8. Se houver exame com mais de 5 dias, abre uma caixinha com a lista para você marcar quais quer baixar.
 9. **Abrir pasta dos pacientes** abre a pasta com os PDFs. **Trocar senha** serve para quando mudar a senha de algum sistema.
 
-O navegador trabalha escondido. Pode continuar usando o computador, só não feche a janela até aparecer "Pronto".
+O navegador trabalha escondido. Os sites são consultados **ao mesmo tempo** (SISREG, os dois laboratórios e os dois sites de imagem, cada um no seu navegador), e cada linha do quadro mostra o nome do paciente na frente. Pode continuar usando o computador, só não feche a janela até aparecer "Pronto".
 
 Os arquivos `baixar-tudo.bat`, `baixar-boletins.bat`, `baixar-exames.bat` e `trocar-senha.bat` continuam funcionando, no modo antigo de tela preta, caso a janela dê algum problema.
 

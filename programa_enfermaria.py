@@ -32,12 +32,14 @@ import json
 import os
 import re
 import sys
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.02.1"              # sobe a cada atualização publicada
+VERSAO = "2026.12.02.2"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -226,9 +228,11 @@ class Pastas:
         return pasta
 
     def salvar(self):
-        tmp = self.arq.with_name("_controle.tmp")
-        tmp.write_text(json.dumps(self.dados, indent=1, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.arq)
+        with TRAVA_DADOS:
+            texto = json.dumps(self.dados, indent=1, ensure_ascii=False)
+            tmp = self.arq.with_name("_controle.tmp")
+            tmp.write_text(texto, encoding="utf-8")
+            os.replace(tmp, self.arq)
 
     def limpar_antigas(self):
         """Manda para a Lixeira as pastas de quem está há mais de 3 dias fora da lista."""
@@ -700,9 +704,10 @@ class LaborClinico:
             pass
         # termo diferente do anterior: espera a lista de pedidos mudar (até 10 s)
         if termo != self.termo_atual:
+            vazio = r"() => /nenhum (pedido|resultado|registro)|n[aã]o (foram )?encontrad/i.test(document.body.innerText)"
             for _ in range(20):
                 try:
-                    if p.evaluate(assinatura) != antes:
+                    if p.evaluate(assinatura) != antes or p.evaluate(vazio):
                         break
                 except Exception:
                     pass
@@ -711,9 +716,12 @@ class LaborClinico:
         self.termo_atual = termo
 
     def cartoes(self):
+        # o filtrar() já esperou a lista mudar; aqui só um respiro curto (lista vazia não espera 8 s)
         try:
             self.page.wait_for_function(
-                r"() => /\d{8,}/.test(document.body.innerText)", timeout=8000)
+                r"() => /\d{8,}/.test(document.body.innerText) || "
+                r"/nenhum (pedido|resultado|registro)|n[aã]o (foram )?encontrad/i.test(document.body.innerText)",
+                timeout=2500)
         except Exception:
             return []
         return self.page.evaluate(JS_CARTOES)
@@ -1237,24 +1245,55 @@ def ja_baixado(reg, pasta, lab, ped):
     return not ("PARCIA" in antes and agora != antes)
 
 
+TRAVA_DADOS = threading.RLock()   # o controle (_controle.json) é mexido por vários sites ao mesmo tempo
+
+
 def registrar_exame(reg, lab, ped, **extra):
-    reg.setdefault("exames", {})[chave_exame(lab, ped)] = {
-        "status": ped.get("status", ""), "dia": date.today().isoformat(), **extra}
+    with TRAVA_DADOS:
+        reg.setdefault("exames", {})[chave_exame(lab, ped)] = {
+            "status": ped.get("status", ""), "dia": date.today().isoformat(), **extra}
+
+
+def no_site(fonte, acao):
+    """Roda a ação no navegador do próprio site (cada site tem a sua linha de execução).
+    Devolve um "futuro"; .result() espera e devolve o resultado (ou levanta o erro)."""
+    site = getattr(fonte, "site", None)
+    rotulo = getattr(_contexto, "rotulo", None)
+    if site is None:
+        return _Pronto(acao)
+    return site.rodar(com_rotulo, rotulo, acao)
+
+
+class _Pronto:
+    """Mesmo jeito de um futuro, para quando a ação roda na hora (sem site próprio)."""
+
+    def __init__(self, acao):
+        try:
+            self.valor, self.erro = acao(), None
+        except Exception as e:  # noqa: BLE001
+            self.valor, self.erro = None, e
+
+    def result(self):
+        if self.erro:
+            raise self.erro
+        return self.valor
 
 
 def etapa_exames(labs, pac, pasta, reg=None):
     """Os 3 pedidos mais recentes somando os laboratórios; até 5 dias baixa,
     mais antigos viram pendência. Pedido já baixado antes (reg) não é baixado de novo.
-    Devolve (pendencias, resumo_parcial)."""
+    Os dois laboratórios trabalham ao mesmo tempo. Devolve (pendencias, resumo_parcial)."""
     hoje = date.today()
     reg = reg if reg is not None else {}
     ja = 0
     pend, res = [], {"exames": 0, "aguardando": [], "sem_exame": [], "falhas": []}
     rotulo = nome_curto(pac["nome"])
     pedidos = []
-    for lab in labs:
+    buscas = [(lab, no_site(lab, lambda lab=lab: com_nova_tentativa(lab, lambda: lab.candidatos(pac))))
+              for lab in labs]
+    for lab, futuro in buscas:
         try:
-            pedidos += com_nova_tentativa(lab, lambda: lab.candidatos(pac))
+            pedidos += futuro.result()
         except Exception as e:
             msg = str(e).splitlines()[0][:150]
             res["falhas"].append((rotulo, f"exames ({lab.nome}): {msg}"))
@@ -1265,68 +1304,81 @@ def etapa_exames(labs, pac, pasta, reg=None):
             print("    exames: nenhum pedido encontrado nos laboratórios")
         return pend, res
     pedidos.sort(key=lambda d: d["ordem"], reverse=True)
-    contados = 0
-    for ped in pedidos:
-        if contados >= QUANTOS_EXAMES:
-            break
+
+    def tratar(ped):
+        """Um pedido (roda no navegador do laboratório dele). Devolve o que aconteceu."""
         lab = ped["fonte"]
-        quando = f"{ped['entrada']:%d/%m} ({lab.nome})"
         idade = (hoje - ped["entrada"]).days
         if ja_baixado(reg, pasta, lab, ped):
-            contados += 1
-            ja += 1
-            continue
+            return ("ja",)
         if idade > DIAS_AUTOMATICO:
             r = reg.get("exames", {}).get(chave_exame(lab, ped), {})
             if (pasta / lab.arquivo(ped)).exists() or r.get("recusado"):
-                contados += 1  # já baixado, ou você já disse que não quer
-                ja += 1
-                continue
+                return ("ja",)  # já baixado, ou você já disse que não quer
             try:
                 if not com_nova_tentativa(lab, lambda: lab.confirmar(pac, ped)):
-                    continue  # homônimo: data de nascimento diferente, não conta
+                    return ("outro",)  # homônimo: data de nascimento diferente, não conta
             except Exception:
                 pass  # na dúvida, deixa na lista para você decidir
-            contados += 1
-            pend.append((pac, pasta, ped, idade))
-            print(f"    exames: pedido de {quando}, {idade} dias, ficou para você decidir")
-            continue
+            return ("pendente", idade)
         if ped.get("sem_resultado"):
-            contados += 1
-            res["aguardando"].append(f"{rotulo} ({quando})")
-            print(f"    exames: pedido de {quando} ainda sem resultado")
-            continue
+            return ("aguardando",)
         ped["anterior"] = reg.get("exames", {}).get(chave_exame(lab, ped), {}).get("status", "")
         try:
             salvos, falhas = com_nova_tentativa(lab, lambda: lab.baixar_pedido(pac, pasta, ped))
         except OutroPaciente:
-            continue  # homônimo: data de nascimento diferente, não conta
+            return ("outro",)
         except Exception as e:
-            contados += 1
-            msg = str(e).splitlines()[0][:150]
-            res["falhas"].append((rotulo, f"exames: pedido de {quando}: {msg}"))
-            print(f"    exames: pedido de {quando} FALHOU ({msg})")
-            continue
-        contados += 1  # os 3 mais recentes contam mesmo sem resultado ainda
-        if ped.get("sem_novidade"):
-            ja += 1
-            continue
-        parcial = re.match(r"PARCIAL (\d+)/(\d+)", ped.get("status", ""))
-        if salvos:
-            res["exames"] += len(salvos)
-            extra = f", só {parcial.group(1)} de {parcial.group(2)} exames liberados" if parcial else ""
-            print(f"    exames: pedido de {quando} salvo ({len(salvos)} laudo(s){extra})")
-            if parcial:
-                res["aguardando"].append(f"{rotulo} ({quando}: {parcial.group(1)} de "
-                                         f"{parcial.group(2)} liberados, baixa de novo quando sair o resto)")
-            if not falhas:
-                registrar_exame(reg, lab, ped)
-        if falhas:
-            res["falhas"].append((rotulo, f"exames: {falhas} laudo(s) do pedido de {quando} não abriram"))
-            print(f"    exames: {falhas} laudo(s) do pedido de {quando} não abriram")
-        if not salvos and not falhas:
-            res["aguardando"].append(f"{rotulo} ({quando})")
-            print(f"    exames: pedido de {quando} ainda sem resultado")
+            return ("falha", str(e).splitlines()[0][:150])
+        return ("baixado", salvos, falhas)
+
+    contados, k = 0, 0
+    while contados < QUANTOS_EXAMES and k < len(pedidos):
+        # os próximos que faltam para completar 3 vão juntos, cada um no seu laboratório
+        lote = pedidos[k:k + QUANTOS_EXAMES - contados]
+        k += len(lote)
+        futuros = [(ped, no_site(ped["fonte"], lambda ped=ped: tratar(ped))) for ped in lote]
+        for ped, futuro in futuros:
+            lab = ped["fonte"]
+            quando = f"{ped['entrada']:%d/%m} ({lab.nome})"
+            try:
+                r = futuro.result()
+            except Exception as e:
+                r = ("falha", str(e).splitlines()[0][:150])
+            if r[0] == "outro":
+                continue  # homônimo não conta: o próximo pedido entra no lugar
+            contados += 1  # os 3 mais recentes contam mesmo sem resultado ainda
+            if r[0] == "ja":
+                ja += 1
+            elif r[0] == "pendente":
+                pend.append((pac, pasta, ped, r[1]))
+                print(f"    exames: pedido de {quando}, {r[1]} dias, ficou para você decidir")
+            elif r[0] == "aguardando":
+                res["aguardando"].append(f"{rotulo} ({quando})")
+                print(f"    exames: pedido de {quando} ainda sem resultado")
+            elif r[0] == "falha":
+                res["falhas"].append((rotulo, f"exames: pedido de {quando}: {r[1]}"))
+                print(f"    exames: pedido de {quando} FALHOU ({r[1]})")
+            elif ped.get("sem_novidade"):
+                ja += 1
+            else:
+                _, salvos, falhas = r
+                parcial = re.match(r"PARCIAL (\d+)/(\d+)", ped.get("status", ""))
+                if salvos:
+                    res["exames"] += len(salvos)
+                    extra = f", só {parcial.group(1)} de {parcial.group(2)} exames liberados" if parcial else ""
+                    print(f"    exames: pedido de {quando} salvo ({len(salvos)} laudo(s){extra})")
+                    if parcial:
+                        res["aguardando"].append(f"{rotulo} ({quando}: {parcial.group(1)} de "
+                                                 f"{parcial.group(2)} liberados, baixa de novo quando sair o resto)")
+                    if not falhas:
+                        registrar_exame(reg, lab, ped)
+                if falhas:
+                    res["falhas"].append((rotulo, f"exames: {falhas} laudo(s) do pedido de {quando} não abriram"))
+                    print(f"    exames: {falhas} laudo(s) do pedido de {quando} não abriram")
+                if not salvos and not falhas:
+                    res["aguardando"].append(f"{rotulo} ({quando})")
+                    print(f"    exames: pedido de {quando} ainda sem resultado")
     if not (pend or res["exames"] or res["aguardando"] or res["falhas"] or contados):
         res["sem_exame"].append(rotulo)
         print("    exames: nenhum pedido deste paciente nos laboratórios (só homônimos)")
@@ -1855,6 +1907,81 @@ def montar_pacote(pasta, rotulo, reg):
     return True
 
 
+# ============================================================ TRABALHO EM PARALELO
+_contexto = threading.local()   # paciente que a linha de execução atual está tratando
+
+
+def com_rotulo(rotulo, acao, *args):
+    antes = getattr(_contexto, "rotulo", None)
+    _contexto.rotulo = rotulo
+    try:
+        return acao(*args)
+    finally:
+        _contexto.rotulo = antes
+
+
+class SaidaComRotulo:
+    """Junta o que cada linha de execução escreve e solta linha por linha, com o nome do
+    paciente na frente, para as mensagens dos sites não se misturarem."""
+
+    def __init__(self, destino):
+        self.destino = destino
+        self.buffers = threading.local()
+        self.trava = threading.Lock()
+
+    def write(self, texto):
+        buf = getattr(self.buffers, "b", "") + texto
+        *linhas, resto = buf.split("\n")
+        self.buffers.b = resto
+        if linhas:
+            rotulo = getattr(_contexto, "rotulo", None)
+            saida = "".join((f"  {rotulo} | {l.strip()}\n" if rotulo and l.strip() else l + "\n")
+                            for l in linhas)
+            with self.trava:
+                self.destino.write(saida)
+                self.destino.flush()
+        return len(texto)
+
+    def flush(self):
+        pass
+
+
+class Site:
+    """Um site com navegador próprio na sua própria linha de execução.
+    (O Playwright não deixa usar o mesmo navegador em linhas diferentes.)"""
+
+    def __init__(self, nome):
+        self.nome = nome
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=nome)
+        self.pw = self.nav = self.ctx = None
+
+    def rodar(self, acao, *args):
+        return self.executor.submit(acao, *args)
+
+    def abrir(self):
+        def _abrir():
+            from playwright.sync_api import sync_playwright
+            self.pw = sync_playwright().start()
+            self.nav = abrir_navegador(self.pw)
+            self.ctx = self.nav.new_context(viewport={"width": 1300, "height": 900}, locale="pt-BR",
+                                            accept_downloads=True)
+            self.ctx.set_default_timeout(TEMPO_LIMITE_MS)
+        return self.rodar(_abrir)
+
+    def fechar(self):
+        def _fechar():
+            for coisa in (self.nav, self.pw):
+                try:
+                    coisa.close() if coisa is self.nav else coisa.stop()
+                except Exception:
+                    pass
+        try:
+            self.rodar(_fechar).result(timeout=60)
+        except Exception:
+            pass
+        self.executor.shutdown(wait=False)
+
+
 # ============================================================ PRINCIPAL
 def abrir_navegador(pw):
     caminho = os.environ.get("NAVEGADOR")
@@ -1950,6 +2077,246 @@ def main():
     executar("--so-exames" not in args, "--so-boletins" not in args)
 
 
+def tarefa_boletim(sis, pac, pasta, reg, pastas, pasta_erros, n):
+    """Boletim SISREG de um paciente (roda no navegador do SISREG). Devolve o resumo parcial."""
+    rotulo = nome_curto(pac["nome"])
+    res = {"boletins": 0, "boletins_antes": 0, "devolvidos": [], "falhas": [], "conferir": []}
+    if reg.get("boletim") == date.today().isoformat() and any(pasta.glob("*SISREG*.pdf")):
+        res["boletins_antes"] += 1
+        print("    boletim: já baixado hoje")
+        return res
+    for tentativa in (1, 2):
+        try:
+            situacao, linha = sis.pesquisar(pac["sisreg"])
+            if situacao is None:
+                res["falhas"].append((rotulo, "boletim não encontrado no SISREG"))
+                print("    boletim: NÃO ENCONTRADO")
+            elif "DEVOLV" in situacao:
+                res["devolvidos"].append(rotulo)
+                print("    boletim: DEVOLVIDO, atualize e rode de novo")
+            else:
+                confere = sis.salvar_boletim(linha, pasta / f"{rotulo} SISREG.pdf", pac["sisreg"])
+                res["boletins"] += 1
+                with TRAVA_DADOS:
+                    reg["boletim"] = date.today().isoformat()
+                pastas.salvar()
+                if confere:
+                    print(f"    boletim: salvo ({situacao})")
+                else:
+                    res["conferir"].append(rotulo)
+                    print(f"    boletim: salvo ({situacao}), mas o número SISREG não aparece no PDF: confira")
+            return res
+        except Exception as e:
+            if tentativa == 1:
+                try:
+                    sis.login()
+                except Exception:
+                    pass
+                continue
+            msg = str(e).splitlines()[0][:150]
+            res["falhas"].append((rotulo, f"boletim: {msg}"))
+            print(f"    boletim: FALHOU ({msg})")
+            pasta_erros.mkdir(exist_ok=True)
+            try:
+                sis.page.screenshot(path=str(pasta_erros / f"sisreg {n}.png"), full_page=True)
+            except Exception:
+                pass
+            if not getattr(sis, "diag_feito", False):
+                try:
+                    sis.diagnostico(pasta_erros / "_diagnostico.txt")
+                    sis.diag_feito = True
+                except Exception:
+                    pass
+    return res
+
+
+def foto_do_erro(fonte, pasta_erros, n):
+    pasta_erros.mkdir(exist_ok=True)
+    try:
+        fonte.page.screenshot(path=str(pasta_erros / f"{fonte.nome} {n}.png"), full_page=True)
+    except Exception:
+        pass
+
+
+def _rodar_sites(pacientes, pastas, pasta_erros, cred, fazer_boletim, fazer_exames, juntar, sites, andamento):
+    """Cada site num navegador próprio, todos ao mesmo tempo:
+    SISREG, os dois laboratórios (juntos, por causa da regra dos 3 últimos) e cada site de imagem."""
+    # pastas de todos antes de começar (os sites mexem nelas ao mesmo tempo)
+    fila = []
+    for n, pac in enumerate(pacientes, 1):
+        pasta = pastas.do_paciente(pac)
+        fila.append((n, pac, pasta, pastas.dados[pac["sisreg"]]))
+
+    def preparar(classe, servico, nome_site):
+        if not cred.get(servico):
+            return None
+        site = Site(nome_site)
+        sites.append(site)
+        return site, classe, cred[servico]
+
+    planos = []
+    if fazer_boletim:
+        planos.append(("sisreg", preparar(None, SERVICO_SISREG, "SISREG")))
+    if fazer_exames:
+        planos += [("lab", preparar(LaborClinico, SERVICO_LAB1, "Labor")),
+                   ("lab", preparar(ResultNet, SERVICO_LAB2, "LabMunicipal")),
+                   ("imagem", preparar(Tzion, SERVICO_TC1, "Tzion")),
+                   ("imagem", preparar(Dis, SERVICO_IMG2, "DIS"))]
+    planos = [(tipo, pl) for tipo, pl in planos if pl]
+
+    # abre os navegadores e entra em todos os sites ao mesmo tempo
+    for _, (site, _, _) in planos:
+        site.abrir()
+
+    def entrar(site, classe, c):
+        if site.ctx is None:
+            raise RuntimeError("o navegador não abriu")
+        obj = Sisreg(site.ctx.new_page(), *c) if classe is None else classe(site.ctx, *c)
+        obj.site = site
+        obj.pasta_erros = pasta_erros
+        obj.login()
+        return obj
+
+    logins = [(tipo, site, site.rodar(entrar, site, classe, c)) for tipo, (site, classe, c) in planos]
+    print("Entrando nos sistemas (todos ao mesmo tempo)...")
+    sis, labs, imagens = None, [], []
+    for tipo, site, futuro in logins:
+        nome = {"SISREG": "SISREG", "Labor": "Labor Clínico", "LabMunicipal": "Lab. Municipal",
+                "Tzion": "Tomografia ICDM", "DIS": "Imagem DIS"}[site.nome]
+        try:
+            obj = futuro.result()
+        except Exception as e:
+            msg = str(e).splitlines()[0][:200]
+            print(f"  {nome}: {msg}")
+            o_que = {"sisreg": "nenhum boletim baixado", "lab": "nenhum exame dele baixado",
+                     "imagem": "nenhum exame de imagem dele baixado"}[tipo]
+            juntar({"falhas": [(nome, f"login falhou, {o_que} ({msg})")]})
+            continue
+        print(f"  {nome}: entrou")
+        if tipo == "sisreg":
+            sis = obj
+        elif tipo == "lab":
+            labs.append(obj)
+        else:
+            imagens.append(obj)
+
+    # andamento: cada (site, paciente) é um passo
+    etapas = (1 if sis else 0) + (1 if labs else 0) + len(imagens)
+    total = max(1, etapas * len(fila))
+    feitos = [0]
+    trava = threading.Lock()
+
+    def passo(texto):
+        with trava:
+            feitos[0] += 1
+            k = feitos[0]
+        if andamento:
+            andamento(k, total, texto)
+
+    futuros = []
+    if sis:
+        def boletim(n, pac, pasta, reg):
+            try:
+                juntar(tarefa_boletim(sis, pac, pasta, reg, pastas, pasta_erros, n))
+            finally:
+                passo(f"{nome_curto(pac['nome'])}: boletim")
+        futuros += [sis.site.rodar(com_rotulo, nome_curto(pac["nome"]), boletim, n, pac, pasta, reg)
+                    for n, pac, pasta, reg in fila]
+
+    for fonte in imagens:
+        def imagem(fonte, n, pac, pasta):
+            try:
+                parcial = etapa_imagens([fonte], pac, pasta)
+                juntar(parcial)
+                if parcial["falhas"]:
+                    foto_do_erro(fonte, pasta_erros, n)
+            except Exception as e:
+                msg = str(e).splitlines()[0][:150]
+                juntar({"falhas": [(nome_curto(pac["nome"]), f"imagem ({fonte.nome}): {msg}")]})
+                print(f"    imagem ({fonte.nome}): FALHOU ({msg})")
+            finally:
+                passo(f"{nome_curto(pac['nome'])}: {fonte.nome}")
+        futuros += [fonte.site.rodar(com_rotulo, nome_curto(pac["nome"]), imagem, fonte, n, pac, pasta)
+                    for n, pac, pasta, _ in fila]
+
+    pendencias = []
+    coordenador = None
+    if labs:
+        # um "coordenador" por paciente (3 ao mesmo tempo) manda o trabalho para os dois laboratórios
+        coordenador = ThreadPoolExecutor(max_workers=3, thread_name_prefix="labs")
+
+        def exames(n, pac, pasta, reg):
+            try:
+                pend, parcial = etapa_exames(labs, pac, pasta, reg)
+                pastas.salvar()
+                with trava:
+                    pendencias.append((n, pend))
+                juntar(parcial)
+                if parcial["falhas"]:
+                    for lab in labs:
+                        lab.site.rodar(foto_do_erro, lab, pasta_erros, n).result()
+            except Exception as e:
+                msg = str(e).splitlines()[0][:150]
+                juntar({"falhas": [(nome_curto(pac["nome"]), f"exames: {msg}")]})
+                print(f"    exames: FALHOU ({msg})")
+            finally:
+                passo(f"{nome_curto(pac['nome'])}: laboratórios")
+        futuros += [coordenador.submit(com_rotulo, nome_curto(pac["nome"]), exames, n, pac, pasta, reg)
+                    for n, pac, pasta, reg in fila]
+
+    for futuro in futuros:
+        try:
+            futuro.result()
+        except Exception as e:
+            print(f"  erro inesperado: {str(e).splitlines()[0][:150]}")
+    if coordenador:
+        coordenador.shutdown(wait=True)
+    pastas.salvar()
+    pendencias.sort(key=lambda x: x[0])  # na ordem do censo
+    return [p for _, lista in pendencias for p in lista], labs
+
+
+def _exames_antigos(pendencias, labs, pastas, escolher, juntar):
+    """Exames com mais de 5 dias: você escolhe quais baixar."""
+    if not (labs and pendencias):
+        return
+    print("\n======= EXAMES COM MAIS DE %d DIAS (não baixados) =======" % DIAS_AUTOMATICO)
+    itens = [f"{nome_curto(pac['nome'])}: pedido de {ped['entrada']:%d/%m/%Y} "
+             f"({idade} dias, {ped['fonte'].nome})" for pac, _, ped, idade in pendencias]
+    escolhidos = escolher(itens)
+    if escolhidos is None:  # execução automática: ninguém para responder
+        for item in itens:
+            print(f"  {item}")
+        print("  Ficam para você escolher quando rodar pela janela.")
+        return
+    if not escolhidos:
+        print("  nenhum escolhido para baixar")
+    for k, (pac, _, ped, _) in enumerate(pendencias, 1):
+        if k not in escolhidos:  # você disse que não quer: não pergunta de novo
+            registrar_exame(pastas.dados[pac["sisreg"]], ped["fonte"], ped, recusado=True)
+    pastas.salvar()
+    futuros = []
+    for k in escolhidos:
+        pac, pasta, ped, _ = pendencias[k - 1]
+        lab = ped["fonte"]
+        def baixar(lab=lab, pac=pac, pasta=pasta, ped=ped):
+            return com_nova_tentativa(lab, lambda: lab.baixar_pedido(pac, pasta, ped))
+        futuros.append((k, pac, ped, lab, no_site(lab, baixar)))
+    for k, pac, ped, lab, futuro in futuros:
+        try:
+            salvos, falhas = futuro.result()
+            if salvos and not falhas:
+                registrar_exame(pastas.dados[pac["sisreg"]], lab, ped)
+                pastas.salvar()
+            juntar({"exames": len(salvos)})
+            print(f"  {itens[k - 1]}: salvo ({len(salvos)} laudo(s))" if salvos
+                  else f"  {itens[k - 1]}: sem resultado")
+        except OutroPaciente:
+            print(f"  {itens[k - 1]}: não era este paciente (data de nascimento diferente)")
+        except Exception as e:
+            print(f"  {itens[k - 1]}: FALHOU ({str(e).splitlines()[0][:150]})")
+
+
 class JaRodando(Exception):
     """Outra execução (manual ou a do meio-dia) já está rodando."""
 
@@ -1991,7 +2358,7 @@ class Trava:
 
 
 def executar(fazer_boletim, fazer_exames, texto_censo=None, perguntar=None, escolher=None,
-             abrir_pasta=True, automatico=False):
+             abrir_pasta=True, automatico=False, andamento=None):
     """Roda tudo. A janela (app_enfermaria.py) passa perguntar/escolher próprios;
     no console são usados input() e getpass. automatico=True (meio-dia): não pergunta
     nada, usa só senhas guardadas e o último censo lido. Devolve o resumo."""
@@ -2000,10 +2367,11 @@ def executar(fazer_boletim, fazer_exames, texto_censo=None, perguntar=None, esco
         escolher = lambda itens: None  # noqa: E731
     with Trava():
         return _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher,
-                         abrir_pasta, automatico)
+                         abrir_pasta, automatico, andamento)
 
 
-def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abrir_pasta, automatico):
+def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abrir_pasta, automatico,
+              andamento=None):
     escolher = escolher or escolher_no_console
     pacientes, origem = carregar_pacientes(texto_censo, usar_guardado=automatico)
     if not pacientes:
@@ -2025,188 +2393,29 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
                           "Rode uma vez pela janela e marque Guardar.")
                 else:
                     print(f"{nome}: sem usuário e senha, este sistema fica de fora hoje.")
-    cred_sisreg, cred_lab, cred_lab2, cred_tc1, cred_img2 = (cred.get(sv) for sv, _ in SISTEMAS)
-
-    from playwright.sync_api import sync_playwright
 
     resumo = {"boletins": 0, "boletins_antes": 0, "pacotes": 0, "devolvidos": [], "falhas": [],
               "exames": 0, "conferir": [],
               "imagens": 0, "sem_laudo": [],
               "aguardando": [], "sem_exame": []}
-    pendencias = []
-    with sync_playwright() as pw:
-        nav = abrir_navegador(pw)
-        ctx = nav.new_context(viewport={"width": 1300, "height": 900}, locale="pt-BR",
-                              accept_downloads=True)
-        ctx.set_default_timeout(TEMPO_LIMITE_MS)
+    trava_resumo = threading.Lock()
 
-        sis = None
-        if fazer_boletim and cred_sisreg:
-            sis = Sisreg(ctx.new_page(), *cred_sisreg)
-            print("Entrando no SISREG...")
-            try:
-                sis.login()
-            except Exception as e:
-                print(f"  SISREG: {e}")
-                resumo["falhas"].append(("SISREG", f"login falhou, nenhum boletim baixado ({e})"))
-                sis = None
-        labs = []
-        if fazer_exames:
-            for classe, c in ((LaborClinico, cred_lab), (ResultNet, cred_lab2)):
-                if not c:
-                    continue
-                lab = classe(ctx, *c)
-                lab.pasta_erros = pasta_erros
-                print(f"Entrando no {lab.nome}...")
-                try:
-                    lab.login()
-                    labs.append(lab)
-                except Exception as e:
-                    print(f"  {lab.nome}: {e}")
-                    resumo["falhas"].append((lab.nome, f"login falhou, nenhum exame dele baixado ({e})"))
-        imagens = []
-        if fazer_exames:
-            for classe, c in ((Tzion, cred_tc1), (Dis, cred_img2)):
-                if not c:
-                    continue
-                fonte = classe(ctx, *c)
-                print(f"Entrando no {fonte.nome}...")
-                try:
-                    fonte.login()
-                    imagens.append(fonte)
-                except Exception as e:
-                    print(f"  {fonte.nome}: {e}")
-                    resumo["falhas"].append((fonte.nome, f"login falhou, nenhum exame de imagem dele baixado ({e})"))
+    def juntar(parcial):
+        with trava_resumo:
+            for chave, valor in parcial.items():
+                resumo[chave] += valor
 
-        diag_feito = False
-        for n, pac in enumerate(pacientes, 1):
-            rotulo = nome_curto(pac["nome"])
-            print(f"[{n}/{len(pacientes)}] {rotulo}")
-            pasta = pastas.do_paciente(pac)
-            reg = pastas.dados[pac["sisreg"]]
-
-            if sis and reg.get("boletim") == date.today().isoformat() and any(pasta.glob("*SISREG*.pdf")):
-                resumo["boletins_antes"] += 1
-                print("    boletim: já baixado hoje")
-            elif sis:
-                for tentativa in (1, 2):
-                    try:
-                        situacao, linha = sis.pesquisar(pac["sisreg"])
-                        if situacao is None:
-                            resumo["falhas"].append((rotulo, "boletim não encontrado no SISREG"))
-                            print("    boletim: NÃO ENCONTRADO")
-                        elif "DEVOLV" in situacao:
-                            resumo["devolvidos"].append(rotulo)
-                            print("    boletim: DEVOLVIDO, atualize e rode de novo")
-                        else:
-                            confere = sis.salvar_boletim(linha, pasta / f"{rotulo} SISREG.pdf",
-                                                         pac["sisreg"])
-                            resumo["boletins"] += 1
-                            reg["boletim"] = date.today().isoformat()
-                            pastas.salvar()
-                            if confere:
-                                print(f"    boletim: salvo ({situacao})")
-                            else:
-                                resumo["conferir"].append(rotulo)
-                                print(f"    boletim: salvo ({situacao}), mas o número SISREG "
-                                      "não aparece no PDF: confira")
-                        break
-                    except Exception as e:
-                        if tentativa == 1:
-                            try:
-                                sis.login()
-                            except Exception:
-                                pass
-                            continue
-                        msg = str(e).splitlines()[0][:150]
-                        resumo["falhas"].append((rotulo, f"boletim: {msg}"))
-                        print(f"    boletim: FALHOU ({msg})")
-                        pasta_erros.mkdir(exist_ok=True)
-                        try:
-                            sis.page.screenshot(path=str(pasta_erros / f"sisreg {n}.png"), full_page=True)
-                        except Exception:
-                            pass
-                        if not diag_feito:
-                            try:
-                                sis.diagnostico(pasta_erros / "_diagnostico.txt")
-                                diag_feito = True
-                            except Exception:
-                                pass
-
-            if labs:
-                try:
-                    pend, parcial = etapa_exames(labs, pac, pasta, reg)
-                    pastas.salvar()
-                    pendencias += pend
-                    resumo["exames"] += parcial["exames"]
-                    for chave in ("aguardando", "sem_exame", "falhas"):
-                        resumo[chave] += parcial[chave]
-                    if parcial["falhas"]:
-                        pasta_erros.mkdir(exist_ok=True)
-                        for lab in labs:
-                            try:
-                                lab.page.screenshot(path=str(pasta_erros / f"{lab.nome} {n}.png"),
-                                                    full_page=True)
-                            except Exception:
-                                pass
-                except Exception as e:
-                    msg = str(e).splitlines()[0][:150]
-                    resumo["falhas"].append((rotulo, f"exames: {msg}"))
-                    print(f"    exames: FALHOU ({msg})")
-
-            if imagens:
-                try:
-                    parcial = etapa_imagens(imagens, pac, pasta)
-                    resumo["imagens"] += parcial["imagens"]
-                    resumo["sem_laudo"] += parcial["sem_laudo"]
-                    resumo["falhas"] += parcial["falhas"]
-                    if parcial["falhas"]:
-                        pasta_erros.mkdir(exist_ok=True)
-                        for fonte in imagens:
-                            try:
-                                fonte.page.screenshot(path=str(pasta_erros / f"{fonte.nome} {n}.png"),
-                                                      full_page=True)
-                            except Exception:
-                                pass
-                except Exception as e:
-                    msg = str(e).splitlines()[0][:150]
-                    resumo["falhas"].append((rotulo, f"imagem: {msg}"))
-                    print(f"    imagem: FALHOU ({msg})")
-
-        # ---------------------------------------- exames antigos: você escolhe
-        if labs and pendencias:
-            print("\n======= EXAMES COM MAIS DE %d DIAS (não baixados) =======" % DIAS_AUTOMATICO)
-            itens = [f"{nome_curto(pac['nome'])}: pedido de {ped['entrada']:%d/%m/%Y} "
-                     f"({idade} dias, {ped['fonte'].nome})" for pac, _, ped, idade in pendencias]
-            escolhidos = escolher(itens)
-            if escolhidos is None:  # execução automática: ninguém para responder
-                for item in itens:
-                    print(f"  {item}")
-                print("  Ficam para você escolher quando rodar pela janela.")
-                escolhidos = []
-            else:
-                if not escolhidos:
-                    print("  nenhum escolhido para baixar")
-                for k, (pac, _, ped, _) in enumerate(pendencias, 1):
-                    if k not in escolhidos:  # você disse que não quer: não pergunta de novo
-                        registrar_exame(pastas.dados[pac["sisreg"]], ped["fonte"], ped, recusado=True)
-                pastas.salvar()
-            for k in escolhidos:
-                pac, pasta, ped, _ = pendencias[k - 1]
-                try:
-                    lab = ped["fonte"]
-                    salvos, falhas = com_nova_tentativa(lab, lambda: lab.baixar_pedido(pac, pasta, ped))
-                    if salvos and not falhas:
-                        registrar_exame(pastas.dados[pac["sisreg"]], lab, ped)
-                        pastas.salvar()
-                    resumo["exames"] += len(salvos)
-                    print(f"  {itens[k - 1]}: salvo ({len(salvos)} laudo(s))" if salvos
-                          else f"  {itens[k - 1]}: sem resultado")
-                except OutroPaciente:
-                    print(f"  {itens[k - 1]}: não era este paciente (data de nascimento diferente)")
-                except Exception as e:
-                    print(f"  {itens[k - 1]}: FALHOU ({str(e).splitlines()[0][:150]})")
-        nav.close()
+    saida_original = sys.stdout
+    sys.stdout = SaidaComRotulo(saida_original)
+    sites = []
+    try:
+        pendencias, labs = _rodar_sites(pacientes, pastas, pasta_erros, cred, fazer_boletim, fazer_exames,
+                                        juntar, sites, andamento)
+        _exames_antigos(pendencias, labs, pastas, escolher, juntar)
+    finally:
+        for site in sites:
+            site.fechar()
+        sys.stdout = saida_original
 
     # ---------------------------------------- pacote da atualização diária (CRUE)
     for pac in pacientes:
