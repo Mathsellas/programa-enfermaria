@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.02.3",
- "novidades": "Correções da revisão: laboratórios mais seguros contra pegar a lista errada ou o laudo de outro paciente, pergunta dos exames antigos volta a aparecer na tela preta, atualização por .zip instala o que faltar, diagnóstico de erro sem nenhum nome.",
+ "versao": "2026.12.02.4",
+ "novidades": "Lab. Municipal: o PDF do laudo agora é pego por onde o site mandar (rede, aba nova, botões da janela ou da linha); se não houver PDF, salva a impressão da janela do laudo.",
  "pip": [
   "playwright",
   "keyring",
@@ -9,14 +9,14 @@
  ],
  "arquivos": {
   "Abrir Programa Enfermaria.bat": "00a3103d53b81db2d9da76bf248050b46c6bb1ef36ee63ef1abe5a0fa4151292",
-  "LEIA-ME.md": "859bb57dc340eb000871d7a7c39a46036a22d35cb6485f2762a2dce71e5e68cf",
+  "LEIA-ME.md": "5c3a43bf2f23ec16c2b6b968ef9d7c28fbf26a9d63d56c27b52090cd032e13ec",
   "app_enfermaria.py": "ca9f8e9a20c6895a60d01874a9f951a0bf52bc9e58cb06272f3291e21e43c3b4",
   "atualizador.py": "d9abfcbf0cd2c3f286e345e3cc00fb6303b0f22b1c1acd3f41c158010d08c1ca",
   "baixar-boletins.bat": "06ceb27a262428a71e742d6b616cf009eae13e664562ce3b8bf1aefacd16d1cf",
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "ce592e3f8f42cc0d886a56e005b958564d237adf53d4819fa57cf2d3357156bc",
+  "programa_enfermaria.py": "fd5c0583e5a80e1ef8fc5bb9a1e44e61c53336c56d3f1626155fc8c1b6060be8",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

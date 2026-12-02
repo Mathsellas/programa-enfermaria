@@ -79,7 +79,7 @@ O programa procura em **Labor Clínico** e no **Lab. Municipal (ResultNET)** e j
 Para não pegar exame de **homônimo**, ele confere a **data de nascimento do censo**:
 
 - **Labor Clínico:** entra como Convênio, passa pelo aviso da LGPD, filtra pelo primeiro nome (e pelo nome completo se vierem pedidos demais) e compara a data de nascimento que aparece no cartão.
-- **Lab. Municipal:** pesquisa os últimos 30 dias, digita o primeiro nome na "Pesquisa refinada", abre o laudo pela impressora e compara a data de nascimento mostrada no topo do laudo antes de salvar.
+- **Lab. Municipal:** pesquisa os últimos 30 dias, digita o primeiro nome na "Pesquisa refinada", abre o laudo pela impressora e compara a data de nascimento mostrada no topo do laudo antes de salvar. O PDF é pego por onde o site mandar (dentro da janela, aba nova, botão de imprimir/baixar da janela ou da linha). Se o site só mostrar o laudo escrito na janela, sem PDF, o programa salva a impressão dessa janela.
 
 Os arquivos ficam como `LAB dd-mm-aaaa nº do pedido.pdf` (no Lab. Municipal o número é o do atendimento, tipo `MA-2026-...`).
 

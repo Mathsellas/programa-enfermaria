@@ -39,7 +39,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.02.3"              # sobe a cada atualização publicada
+VERSAO = "2026.12.02.4"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -1251,32 +1251,112 @@ class ResultNet:
             self.fechar_laudo()
         return nasc is None or nasc == pac["nasc"]
 
+    JANELA = ".modal.show, .modal.in, .modal[style*='display: block'], [role='dialog']"
+
+    def janela(self):
+        """A janela do laudo aberta agora (ou None)."""
+        todas = self.page.locator(self.JANELA)
+        for k in range(todas.count()):
+            if todas.nth(k).is_visible():
+                return todas.nth(k)
+        return None
+
+    def botoes_da_janela(self, janela):
+        """Botões de imprimir/baixar dentro da janela do laudo (nunca o de fechar)."""
+        achados = []
+        grupos = [
+            janela.locator("button, a, [role=button]").filter(
+                has_text=re.compile(r"imprimir|impress|baixar|download|pdf|salvar|gerar", re.I)),
+            janela.locator("[title*='Imprim' i], [title*='Baixar' i], [title*='Download' i], [title*='PDF' i], "
+                           "[data-original-title*='Imprim' i], [data-original-title*='Baixar' i], "
+                           "[data-original-title*='Download' i], [aria-label*='Imprim' i], "
+                           "[aria-label*='Download' i], .fa-print, .fa-download, .fa-file-pdf, .fa-file-pdf-o, "
+                           ".glyphicon-print, .glyphicon-download-alt, .bi-printer, .bi-download"),
+        ]
+        for grupo in grupos:
+            for k in range(min(grupo.count(), 6)):
+                b = grupo.nth(k)
+                try:
+                    if not b.is_visible():
+                        continue
+                    texto = sem_acento((b.inner_text(timeout=1000) or "") + " " +
+                                       (b.get_attribute("title") or "") + " " + (b.get_attribute("class") or ""))
+                except Exception:
+                    continue
+                if re.search(r"FECHAR|CLOSE|CANCELAR", texto):
+                    continue
+                achados.append(b)
+                if len(achados) >= 3:
+                    return achados
+        return achados
+
     def baixar_pedido(self, pac, pasta, ped):
         p = self.page
-        linha, nasc = self.abrir_laudo(ped)
-        try:
-            if nasc and pac.get("nasc") and nasc != pac["nasc"]:
-                raise OutroPaciente()
-            dados = None
-            for _ in range(10):  # o PDF pode demorar a carregar
-                dados = self.pdf_do_laudo()
-                if dados:
-                    break
-                p.wait_for_timeout(1000)
-        finally:
-            self.fechar_laudo()
+        dados, reserva, motivo = None, None, ""
+        with CapturaPdf(self.ctx, p) as cap:
+            linha, nasc = self.abrir_laudo(ped)
+            try:
+                if nasc and pac.get("nasc") and nasc != pac["nasc"]:
+                    raise OutroPaciente()
+                # 1) o PDF que a janela carrega (dentro dela, pela rede, aba nova ou download)
+                dados = cap.esperar(15)
+                janela = self.janela()
+                # 2) botões de imprimir/baixar dentro da janela
+                if not dados and janela is not None:
+                    for botao in self.botoes_da_janela(janela):
+                        try:
+                            clicar_firme(botao, tempo=5000)
+                        except Exception:
+                            continue
+                        dados = cap.esperar(15)
+                        if dados:
+                            break
+                        # assistente de impressão que abre depois do botão: confirma
+                        confirma = p.locator(self.JANELA).get_by_role("button", name=re.compile(
+                            r"^\s*(ok|confirmar|imprimir|gerar|visualizar|baixar)\s*$", re.I))
+                        if confirma.count() and confirma.last.is_visible():
+                            try:
+                                clicar_firme(confirma.last, tempo=5000)
+                                dados = cap.esperar(10)
+                            except Exception:
+                                pass
+                        if dados:
+                            break
+                # 3) laudo escrito na própria janela (sem PDF): guarda a impressão dela como reserva
+                if not dados and janela is not None:
+                    reserva = imprimir_elemento(p, janela)
+                if not dados:
+                    motivo = "o PDF do laudo não apareceu depois de abrir a janela"
+                    self.diagnostico_laudo(janela, cap, motivo)
+            finally:
+                self.fechar_laudo()
+            # 4) botão de download da própria linha (download, aba nova ou rede)
+            if not dados:
+                baixar = linha.locator("[title*='Download' i], [data-original-title*='Download' i], "
+                                       "[title*='Baixar' i], [data-original-title*='Baixar' i], "
+                                       "[aria-label*='Download' i], [aria-label*='Baixar' i], "
+                                       ".fa-download, .glyphicon-download-alt, .bi-download, [download]")
+                for k in range(min(baixar.count(), 2)):
+                    try:
+                        clicar_firme(baixar.nth(k), tempo=5000)
+                    except Exception:
+                        continue
+                    dados = cap.esperar(25)
+                    if dados:
+                        break
+        if not dados and reserva:
+            print("     (laudo sem PDF no site: salvo como impressão da janela do laudo)")
+            dados = reserva
         if not dados:
-            # plano B: botão de download da linha
-            baixar = linha.locator("[title*='Download' i], [data-original-title*='Download' i], "
-                                   "[title*='Baixar' i], [data-original-title*='Baixar' i], [class*='download' i]")
-            if not baixar.count():
-                raise RuntimeError("o PDF do laudo não carregou na janela")
-            with p.expect_download(timeout=TEMPO_LIMITE_MS) as d:
-                clicar_firme(baixar.first)
-            dados = Path(d.value.path()).read_bytes()
-        if not dados.startswith(b"%PDF"):
-            return [], 1
+            raise RuntimeError("o PDF do laudo não veio (diagnóstico gravado em _erros)")
         return substituir(pasta, [f"LAB * {ped['pedido']}.pdf"], {self.arquivo(ped): dados}), 0
+
+    def diagnostico_laudo(self, janela, cap, motivo):
+        if getattr(self, "diag_laudo", False):
+            return
+        self.diag_laudo = True
+        diagnostico_tela(self.pasta_erros, "Lab Municipal laudo", self.page, raiz=janela,
+                         extra=motivo + "\n\nrespostas do site depois do clique:\n" + cap.resumo())
 
 
 def com_nova_tentativa(lab, acao):
@@ -1702,6 +1782,215 @@ def capturar_documento(ctx, p, botao, aceita_html=True):
             pass
 
 
+def _mascarar_caminho(url):
+    """Só o caminho do endereço, sem números nem trechos que possam ser nome (para diagnóstico)."""
+    from urllib.parse import urlsplit
+    try:
+        caminho = urlsplit(url).path
+    except Exception:
+        return "…"
+    partes = []
+    for parte in caminho.split("/"):
+        parte = re.sub(r"\d", "#", parte)
+        if len(parte) > 24 or "%" in parte or re.search(r"[A-Z]{3,}|[^\x00-\x7f]", parte):
+            parte = "…"
+        partes.append(parte)
+    return "/".join(partes)[:120]
+
+
+def _pdf_de_texto(corpo):
+    """PDF escondido em base64 numa resposta de texto/JSON (começa com JVBERi0, que é "%PDF-")."""
+    m = re.search(rb"JVBERi0[A-Za-z0-9+/=\\]{60,}", corpo)
+    if not m:
+        return None
+    b64 = m.group(0).replace(b"\\/", b"/").replace(b"\\n", b"").replace(b"\\r", b"").replace(b"\\", b"")
+    try:
+        dados = base64.b64decode(b64 + b"=" * (-len(b64) % 4))
+    except Exception:
+        return None
+    return dados if dados.startswith(b"%PDF") else None
+
+
+class CapturaPdf:
+    """Escuta o navegador enquanto um laudo é aberto e acha o PDF por onde ele vier:
+    download, resposta do site (inclusive PDF em base64 dentro de JSON), aba nova,
+    visualizador dentro da página ou de um quadro (iframe/embed/object, blob:, ?file=)."""
+
+    TIPOS_IGNORADOS = {"image", "stylesheet", "script", "font", "media", "websocket", "manifest"}
+
+    def __init__(self, ctx, pagina):
+        self.ctx, self.p = ctx, pagina
+        self.respostas, self.downloads, self.novas = [], [], []
+        self.vistas = 0
+        self.antes = set()
+
+    def __enter__(self):
+        self.antes = set(fontes_embutidas(self.p))  # visíveis antes do clique não contam
+        self.ctx.on("response", self._resposta)
+        self.ctx.on("page", self._pagina)
+        self.p.on("download", self._baixou)
+        return self
+
+    def __exit__(self, *erro):
+        for alvo, evento, funcao in ((self.ctx, "response", self._resposta), (self.ctx, "page", self._pagina),
+                                     (self.p, "download", self._baixou)):
+            try:
+                alvo.remove_listener(evento, funcao)
+            except Exception:
+                pass
+        for pg in self.novas:
+            try:
+                pg.close()
+            except Exception:
+                pass
+        return False
+
+    def _resposta(self, r):
+        self.respostas.append(r)
+
+    def _baixou(self, d):
+        self.downloads.append(d)
+
+    def _pagina(self, pg):
+        self.novas.append(pg)
+        pg.on("download", self._baixou)
+
+    def _da_resposta(self, r):
+        try:
+            if r.request.resource_type in self.TIPOS_IGNORADOS:
+                return None
+            h = r.headers
+            tipo = (h.get("content-type") or "").lower()
+            disp = (h.get("content-disposition") or "").lower()
+        except Exception:
+            return None
+        e_pdf = "pdf" in tipo or ".pdf" in disp or "octet-stream" in tipo or "attachment" in disp
+        e_texto = "json" in tipo or "text/plain" in tipo or "xml" in tipo
+        if not (e_pdf or e_texto):
+            return None
+        try:
+            corpo = r.body()
+        except Exception:
+            corpo = b""
+        if e_pdf:
+            i = corpo.find(b"%PDF", 0, 1024)
+            if i >= 0:
+                return corpo[i:]
+            if not corpo and r.request.method == "GET":
+                return buscar_bytes(self.ctx, self.p, r.url)
+            return _pdf_de_texto(corpo[:80_000_000])
+        return _pdf_de_texto(corpo[:80_000_000])
+
+    def procurar(self):
+        if self.downloads:
+            try:
+                dados = Path(self.downloads[0].path()).read_bytes()
+                if dados.startswith(b"%PDF"):
+                    return dados
+            except Exception:
+                pass
+            self.downloads.pop(0)
+        while self.vistas < len(self.respostas):
+            r = self.respostas[self.vistas]
+            self.vistas += 1
+            dados = self._da_resposta(r)
+            if dados:
+                return dados
+        for pg in list(self.novas):
+            try:
+                url = pg.url or ""
+                if not url or url == "about:blank":
+                    continue
+                if re.search(r"\.pdf|application/pdf", url, re.I) or url.startswith(("blob:", "data:")):
+                    dados = buscar_bytes(self.ctx, pg, url)
+                else:
+                    dados = pdf_embutido(self.ctx, pg)
+                if dados:
+                    return dados
+            except Exception:
+                pass
+        dados = pdf_embutido(self.ctx, self.p, ignorar=self.antes)
+        if dados:
+            return dados
+        for fr in self.p.frames[1:]:  # quadro visível que navegou direto para um PDF ou blob
+            url = fr.url or ""
+            if not (url.startswith(("blob:", "data:application/pdf"))
+                    or re.search(r"\.pdf\b|application/pdf", url, re.I)):
+                continue
+            try:
+                if not fr.frame_element().is_visible():
+                    continue  # quadro de uma janela de laudo já fechada
+            except Exception:
+                continue
+            dados = buscar_bytes(self.ctx, self.p, url)
+            if dados:
+                return dados
+        return None
+
+    def esperar(self, segundos):
+        fim = datetime.now() + timedelta(seconds=segundos)
+        while True:
+            dados = self.procurar()
+            if dados or datetime.now() >= fim:
+                return dados
+            self.p.wait_for_timeout(500)
+
+    def resumo(self):
+        """Lista o que o site mandou (só tipo e caminho mascarado), para o diagnóstico."""
+        linhas = []
+        for r in self.respostas:
+            try:
+                if r.request.resource_type in self.TIPOS_IGNORADOS:
+                    continue
+                h = r.headers
+                linhas.append(f"{r.request.method} {r.request.resource_type} {_mascarar_caminho(r.url)} -> "
+                              f"{r.status} {(h.get('content-type') or '?').split(';')[0]} "
+                              f"{h.get('content-length') or '?'} bytes")
+            except Exception:
+                continue
+        linhas += [f"aba nova: {_mascarar_caminho(pg.url)}" for pg in self.novas]
+        linhas += [f"quadro: {_mascarar_caminho(fr.url)}" for fr in self.p.frames[1:]]
+        return "\n".join(linhas[-60:]) or "(nenhuma)"
+
+
+JS_SO_O_ELEMENTO = r"""(el) => {
+    let alvo = el.querySelector('.modal-content') || el;
+    alvo.setAttribute('data-pwimprimir', '1');
+    const st = document.createElement('style');
+    st.id = 'pw-imprimir';
+    st.textContent = `body, body * { visibility: hidden !important; }
+        [data-pwimprimir], [data-pwimprimir] * { visibility: visible !important; }
+        [data-pwimprimir] { position: absolute !important; left: 0 !important; top: 0 !important;
+            width: 100% !important; max-height: none !important; overflow: visible !important;
+            transform: none !important; box-shadow: none !important; margin: 0 !important; }
+        html, body, .modal, .modal-dialog { overflow: visible !important; height: auto !important; }`;
+    document.head.appendChild(st);
+}"""
+
+
+def imprimir_elemento(p, elemento):
+    """PDF só com o conteúdo de uma janela que mostra o laudo em texto (sem PDF por trás).
+    Não imprime janela vazia, só com cabeçalho ou com visualizador de PDF."""
+    try:
+        info = elemento.evaluate("""e => ({texto: (e.innerText || '').replace(/\\s+/g, ' ').trim().length,
+            pdf: e.querySelectorAll('iframe, embed, object, canvas').length})""")
+        if info["pdf"] or info["texto"] < 400:
+            return None
+        elemento.evaluate(JS_SO_O_ELEMENTO)
+        p.emulate_media(media="screen")
+        return p.pdf(format="A4", print_background=True,
+                     margin={"top": "10mm", "bottom": "10mm", "left": "8mm", "right": "8mm"})
+    except Exception:
+        return None
+    finally:
+        try:
+            p.emulate_media(media="null")
+            p.evaluate("""() => { const s = document.getElementById('pw-imprimir'); if (s) s.remove();
+                document.querySelectorAll('[data-pwimprimir]').forEach(e => e.removeAttribute('data-pwimprimir')); }""")
+        except Exception:
+            pass
+
+
 def buscar_bytes(ctx, pagina, url):
     dados = b""
     if not url.startswith("blob:"):
@@ -1721,13 +2010,17 @@ def buscar_bytes(ctx, pagina, url):
 
 
 def fontes_embutidas(pagina):
-    try:
-        return pagina.evaluate("""() => [...document.querySelectorAll('iframe, embed, object')]
-            .filter(e => e.offsetParent !== null || e.getClientRects().length)
-            .map(e => e.src || e.data || e.getAttribute('src') || e.getAttribute('data') || '')
-            .filter(Boolean)""")
-    except Exception:
-        return []
+    """Endereços de iframe/embed/object visíveis na página e dentro dos seus quadros."""
+    fontes = []
+    for fr in pagina.frames:
+        try:
+            fontes += fr.evaluate("""() => [...document.querySelectorAll('iframe, embed, object')]
+                .filter(e => e.offsetParent !== null || e.getClientRects().length)
+                .map(e => e.src || e.data || e.getAttribute('src') || e.getAttribute('data') || '')
+                .filter(Boolean)""")
+        except Exception:
+            continue
+    return list(dict.fromkeys(fontes))
 
 
 def pdf_embutido(ctx, pagina, ignorar=()):
