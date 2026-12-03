@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.03"              # sobe a cada atualização publicada
+VERSAO = "2026.12.03.1"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -1802,16 +1802,35 @@ class Tzion:
             self.login()
         self.campo_nome().first.wait_for(timeout=TEMPO_LIMITE_MS)
         if not self.semana_ok:
-            semana = p.get_by_label(re.compile(r"^\s*Semana\s*$", re.I))
-            if semana.count():
-                semana.first.check()
-            else:
-                p.get_by_text(re.compile(r"^\s*Semana\s*$", re.I)).first.click()
+            # filtros "Semana" e "itens por página": se algum não colaborar, segue sem ele
+            # (antes, um <select> escondido travava 45 s e derrubava o login dos próximos)
+            try:
+                semana = p.get_by_label(re.compile(r"^\s*Semana\s*$", re.I))
+                if semana.count():
+                    semana.first.check(timeout=5000)
+                else:
+                    p.get_by_text(re.compile(r"^\s*Semana\s*$", re.I)).first.click(timeout=5000)
+            except Exception:
+                print("    imagem (Tomografia ICDM): não consegui marcar Semana, sigo com o filtro do site")
             for sel in p.locator("select").all():
-                nums = [t.strip() for t in sel.locator("option").all_inner_texts() if t.strip().isdigit()]
-                if "25" in nums:
-                    sel.select_option(label=max(nums, key=int))
+                try:
+                    nums = [t.strip() for t in sel.locator("option").all_inner_texts() if t.strip().isdigit()]
+                    if "25" not in nums:
+                        continue
+                    maior = max(nums, key=int)
+                    try:
+                        sel.select_option(label=maior, timeout=5000)
+                    except Exception:  # <select> escondido atrás de um menu enfeitado: muda pelo código
+                        sel.evaluate("""(s, v) => { const o = [...s.options].find(o => o.text.trim() === v);
+                            if (o) { s.value = o.value; s.dispatchEvent(new Event('change', {bubbles: true})); } }""",
+                                     maior)
+                except Exception:
+                    pass
             self.semana_ok = True
+            try:
+                p.wait_for_load_state("networkidle", timeout=5000)
+            except Exception:
+                pass
         self.campo_nome().first.fill(termo)
         p.evaluate("() => document.querySelectorAll('[data-pwtc]').forEach(e => e.removeAttribute('data-pwtc'))")
         p.get_by_role("button", name=re.compile(r"Buscar", re.I)).first.click()
@@ -1869,16 +1888,22 @@ class Tzion:
         if not impressora.count():
             raise RuntimeError("não achei a impressora na linha do exame")
         botao = impressora.first
-        dados = capturar_documento(ctx, p, botao, aceita_html=ex["laudado"] is True)
+        dados = capturar_documento(ctx, p, botao, aceita_html=ex["laudado"] is True,
+                                   pasta_erros=getattr(self, "pasta_erros", None), nome_diag="Tzion laudo")
         return substituir(pasta, [f"TC * {ex['id']}.pdf"], {self.arquivo(ex): dados})[0]
 
 
-def capturar_documento(ctx, p, botao, aceita_html=True):
-    """Clica no botão do laudo e devolve o PDF, venha ele como download, aba nova,
-    visualizador dentro da página ou depois de um assistente de impressão.
-    aceita_html=False: não imprime página HTML (pode ser um aviso de laudo pendente)."""
+_diagnosticos_feitos = set()
+
+
+def capturar_documento(ctx, p, botao, aceita_html=True, pasta_erros=None, nome_diag=None, raiz=None):
+    """Clica no botão do laudo e devolve o PDF, venha ele como download, resposta do site,
+    aba nova, visualizador dentro da página ou depois de um assistente de impressão.
+    aceita_html=False: não imprime página HTML (pode ser um aviso de laudo pendente).
+    Se não vier, grava (uma vez por site) o diagnóstico da tela em _erros/_diagnostico <nome_diag>.txt."""
     antes = set(fontes_embutidas(p))
     novas, downloads = [], []
+    cap = CapturaPdf(ctx, p).__enter__()  # respostas do site depois do clique
 
     def ao_baixar(d):
         downloads.append(d)
@@ -1922,19 +1947,29 @@ def capturar_documento(ctx, p, botao, aceita_html=True):
             dados = pdf_embutido(ctx, p, ignorar=antes)
             if dados:
                 break
-            # assistente de impressão: confirma (Imprimir / Gerar / Visualizar / OK)
+            dados = cap.procurar()
+            if dados:
+                break
+            # assistente de impressão: confirma (Imprimir / Gerar / Visualizar / OK), nunca "enviar"
             if confirmou < 2:
                 dialogo = p.locator("[role=dialog]:visible, .modal:visible, .k-window:visible")
                 if dialogo.count():
                     ok = dialogo.first.get_by_role("button", name=re.compile(
                         r"imprimir|gerar|visualizar|baixar|download|pdf|^\s*ok\s*$|confirmar", re.I))
+                    ok = ok.filter(has_not_text=re.compile(r"enviar|e-?mail|whats|compartilh|share|sms", re.I))
                     if ok.count():
                         ok.first.click()
                         confirmou += 1
         if not dados or not dados.startswith(b"%PDF"):
-            raise RuntimeError("o laudo não abriu em PDF")
+            if pasta_erros and nome_diag and nome_diag not in _diagnosticos_feitos:
+                _diagnosticos_feitos.add(nome_diag)
+                diagnostico_tela(pasta_erros, nome_diag, p, raiz=raiz,
+                                 extra="o laudo não veio em PDF depois do clique\n\nrespostas do site:\n"
+                                       + cap.resumo())
+            raise RuntimeError("o laudo não abriu em PDF (diagnóstico gravado em _erros)")
         return dados
     finally:
+        cap.__exit__(None, None, None)
         ctx.remove_listener("page", nova_pagina)
         p.remove_listener("download", ao_baixar)
         for pg in novas:
