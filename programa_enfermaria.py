@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.03.1"              # sobe a cada atualização publicada
+VERSAO = "2026.12.03.2"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -384,7 +384,7 @@ class Sisreg:
         self.senha = senha
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]").count() > 0
+        return self.page.locator("input[type=password]:visible").count() > 0
 
     def login(self):
         p = self.page
@@ -394,13 +394,13 @@ class Sisreg:
         campo_usuario = p.locator(
             "input[name=usuario], input[type=text]:visible").first
         campo_usuario.fill(self.usuario)
-        p.locator("input[type=password]").first.fill(self.senha)
+        p.locator("input[type=password]:visible").first.fill(self.senha)
         botao = p.locator(
             "input[type=submit], button[type=submit], input[value*=ntrar i], button:has-text('ntrar')")
         if botao.count():
             botao.first.click()
         else:
-            p.locator("input[type=password]").first.press("Enter")
+            p.locator("input[type=password]:visible").first.press("Enter")
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(1500)
         if self.na_tela_de_login():
@@ -741,7 +741,7 @@ class LaborClinico:
 
     # ---------------------------------------------------------------- login
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]").count() > 0
+        return self.page.locator("input[type=password]:visible").count() > 0
 
     def fechar_aviso(self, espera=6000):
         """Fecha o aviso da LGPD clicando em ACESSAR MEUS RESULTADOS."""
@@ -759,7 +759,7 @@ class LaborClinico:
         if not self.na_tela_de_login():
             self.fechar_aviso()
             return
-        senha = p.locator("input[type=password]").first
+        senha = p.locator("input[type=password]:visible").first
         usuario = p.locator(
             "xpath=(//input[@type='password'])[1]/preceding::input"
             "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]")
@@ -1133,7 +1133,7 @@ class ResultNet:
         self.diag_feito = False
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]").count() > 0
+        return self.page.locator("input[type=password]:visible").count() > 0
 
     def login(self):
         p = self.page
@@ -1144,12 +1144,12 @@ class ResultNet:
         p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
                   "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
                   ).fill(self.usuario)
-        p.locator("input[type=password]").first.fill(self.senha)
+        p.locator("input[type=password]:visible").first.fill(self.senha)
         botao = p.get_by_role("button", name=re.compile(r"^\s*Acessar\s*$", re.I))
         if botao.count():
             botao.first.click()
         else:
-            p.locator("input[type=password]").first.press("Enter")
+            p.locator("input[type=password]:visible").first.press("Enter")
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(1500)
         if self.na_tela_de_login():
@@ -1720,7 +1720,7 @@ def digitar(campo, texto):
 
 
 def entrar_com_teclado(p, usuario, senha, nome_botao):
-    senha_campo = p.locator("input[type=password]").first
+    senha_campo = p.locator("input[type=password]:visible").first
     digitar(campo_usuario(p), usuario)
     digitar(senha_campo, senha)
     p.wait_for_timeout(300)
@@ -1766,7 +1766,7 @@ class Tzion:
         self.semana_ok = False
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]").count() > 0
+        return self.page.locator("input[type=password]:visible").count() > 0
 
     def login(self):
         p = self.page
@@ -2297,7 +2297,7 @@ class Dis:
         self.senha = senha
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]").count() > 0
+        return self.page.locator("input[type=password]:visible").count() > 0
 
     def login(self):
         p = self.page
@@ -2308,12 +2308,12 @@ class Dis:
         p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
                   "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
                   ).fill(self.usuario)
-        p.locator("input[type=password]").first.fill(self.senha)
+        p.locator("input[type=password]:visible").first.fill(self.senha)
         botao = p.get_by_role("button", name=re.compile(r"Acessar|Entrar", re.I))
         if botao.count():
             botao.first.click()
         else:
-            p.locator("input[type=password]").first.press("Enter")
+            p.locator("input[type=password]:visible").first.press("Enter")
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(2500)
         if self.na_tela_de_login():

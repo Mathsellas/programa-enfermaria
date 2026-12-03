@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.03.1",
- "novidades": "Tzion: filtros Semana/itens por página não travam mais a busca (era o que derrubava o login); laudo também é pego pela rede; diagnóstico quando o laudo não vem.",
+ "versao": "2026.12.03.2",
+ "novidades": "Tzion (e demais sites): o login entrava, mas um campo de senha escondido na tela principal fazia o programa achar que ainda estava no login. Agora só conta campo de senha visível.",
  "pip": [
   "playwright",
   "keyring",
@@ -16,7 +16,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "04b5ca8ceddb6e12826550d45a8e8340e29e691f427122762b2df6cb5b90dc22",
+  "programa_enfermaria.py": "5fbb935102d3f18a9065833360b0464b2dabe6272a5b5928f4f0e3be83366b20",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }
