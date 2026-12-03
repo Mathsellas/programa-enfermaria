@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.02.5"              # sobe a cada atualização publicada
+VERSAO = "2026.12.02.6"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -203,6 +203,7 @@ class Pastas:
             self.dados = json.loads(self.arq.read_text(encoding="utf-8"))
         except Exception:
             self.dados = {}
+        self.tinha_pacientes = bool(self.dados)  # na 1ª vez de todas, ninguém "entrou"
 
     def do_paciente(self, pac):
         sis = pac["sisreg"]
@@ -224,7 +225,7 @@ class Pastas:
                 tmp.unlink()
             except OSError:
                 pass
-        if sis not in self.dados and self.dados:
+        if sis not in self.dados and self.tinha_pacientes:
             novidade(nome_curto(pac["nome"]), "entrou na lista de pendentes")
         reg = self.dados.get(sis, {})  # guarda o que já foi baixado (boletim do dia, exames)
         reg.update({"pasta": nome_pasta, "visto": date.today().isoformat(), "nasc": nasc})
@@ -318,8 +319,15 @@ def novidades_do_dia():
         itens = [tuple(x) for x in dados.get("itens", [])] if dados.get("dia") == hoje else []
     except Exception:
         itens = []
+    ja = {(quem, texto) for _, quem, texto in itens}
+    novos = 0
     with _trava_novidades:
-        itens += _novidades
+        for hora, quem, texto in _novidades:
+            # a mesma novidade de novo (por exemplo, pedido rebaixado porque um laudo falhou) não repete
+            if (quem, texto) not in ja:
+                ja.add((quem, texto))
+                itens.append((hora, quem, texto))
+                novos += 1
         _novidades.clear()
     try:
         tmp = arq.with_suffix(".tmp")
@@ -327,7 +335,7 @@ def novidades_do_dia():
         os.replace(tmp, arq)
     except OSError:
         pass
-    return itens
+    return itens, novos
 
 
 # ============================================================ CREDENCIAIS
@@ -1356,7 +1364,8 @@ class ResultNet:
                                        (b.get_attribute("title") or "") + " " + (b.get_attribute("class") or ""))
                 except Exception:
                     continue
-                if re.search(r"FECHAR|CLOSE|CANCELAR", texto):
+                # nunca fechar, e nunca enviar o laudo para fora (e-mail, WhatsApp, compartilhar)
+                if re.search(r"FECHAR|CLOSE|CANCELAR|ENVIAR|E-?MAIL|ENVELOPE|WHATS|COMPARTILH|SHARE|SMS", texto):
                     continue
                 achados.append(b)
                 if len(achados) >= 3:
@@ -1397,7 +1406,8 @@ class ResultNet:
                             break
                 # 3) laudo escrito na própria janela (sem PDF): guarda a impressão dela como reserva
                 if not dados and janela is not None:
-                    reserva = imprimir_elemento(p, janela)
+                    marcas = [ped["pedido"]] + ([f"{pac['nasc']:%d/%m/%Y}"] if pac.get("nasc") else [])
+                    reserva = imprimir_elemento(p, janela, marcas)
                 if not dados:
                     motivo = "o PDF do laudo não apareceu depois de abrir a janela"
                     self.diagnostico_laudo(janela, cap, motivo)
@@ -1408,7 +1418,7 @@ class ResultNet:
                 baixar = linha.locator("[title*='Download' i], [data-original-title*='Download' i], "
                                        "[title*='Baixar' i], [data-original-title*='Baixar' i], "
                                        "[aria-label*='Download' i], [aria-label*='Baixar' i], "
-                                       ".fa-download, .glyphicon-download-alt, .bi-download, [download]")
+                                       "[class*='download' i], [download]")
                 for k in range(min(baixar.count(), 2)):
                     try:
                         clicar_firme(baixar.nth(k), tempo=5000)
@@ -1897,19 +1907,21 @@ class CapturaPdf:
     def __init__(self, ctx, pagina):
         self.ctx, self.p = ctx, pagina
         self.respostas, self.downloads, self.novas = [], [], []
+        self.pedidos = set()   # pedidos feitos ao site depois que a escuta começou
         self.vistas = 0
         self.antes = set()
 
     def __enter__(self):
         self.antes = set(fontes_embutidas(self.p))  # visíveis antes do clique não contam
+        self.ctx.on("request", self._pedido)
         self.ctx.on("response", self._resposta)
         self.ctx.on("page", self._pagina)
         self.p.on("download", self._baixou)
         return self
 
     def __exit__(self, *erro):
-        for alvo, evento, funcao in ((self.ctx, "response", self._resposta), (self.ctx, "page", self._pagina),
-                                     (self.p, "download", self._baixou)):
+        for alvo, evento, funcao in ((self.ctx, "request", self._pedido), (self.ctx, "response", self._resposta),
+                                     (self.ctx, "page", self._pagina), (self.p, "download", self._baixou)):
             try:
                 alvo.remove_listener(evento, funcao)
             except Exception:
@@ -1921,8 +1933,14 @@ class CapturaPdf:
                 pass
         return False
 
+    def _pedido(self, req):
+        self.pedidos.add(req)
+
     def _resposta(self, r):
-        self.respostas.append(r)
+        # resposta de pedido feito antes (por exemplo, o laudo de outro atendimento que ainda
+        # estava carregando) nunca conta: poderia ser de outro paciente
+        if r.request in self.pedidos:
+            self.respostas.append(r)
 
     def _baixou(self, d):
         self.downloads.append(d)
@@ -2044,13 +2062,16 @@ JS_SO_O_ELEMENTO = r"""(el) => {
 }"""
 
 
-def imprimir_elemento(p, elemento):
+def imprimir_elemento(p, elemento, marcas=()):
     """PDF só com o conteúdo de uma janela que mostra o laudo em texto (sem PDF por trás).
-    Não imprime janela vazia, só com cabeçalho ou com visualizador de PDF."""
+    Não imprime janela vazia, só com cabeçalho, com visualizador de PDF, nem janela que
+    não mostra nenhuma das marcas (nº do atendimento ou nascimento): pode ser outro aviso."""
     try:
-        info = elemento.evaluate("""e => ({texto: (e.innerText || '').replace(/\\s+/g, ' ').trim().length,
+        info = elemento.evaluate("""e => ({texto: (e.innerText || '').replace(/\\s+/g, ' ').trim(),
             pdf: e.querySelectorAll('iframe, embed, object, canvas').length})""")
-        if info["pdf"] or info["texto"] < 400:
+        if info["pdf"] or len(info["texto"]) < 400:
+            return None
+        if marcas and not any(m and m.upper() in info["texto"].upper() for m in marcas):
             return None
         elemento.evaluate(JS_SO_O_ELEMENTO)
         p.emulate_media(media="screen")
@@ -2881,9 +2902,7 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
             resumo["falhas"].append((nome_curto(pac["nome"]), f"pacote CRUE: {str(e).splitlines()[0][:150]}"))
 
     removidas = [] if so_sisreg else pastas.limpar_antigas()
-    with _trava_novidades:
-        resumo["novidades"] = len(_novidades)  # só desta execução
-    hoje_mudou = novidades_do_dia()
+    hoje_mudou, resumo["novidades"] = novidades_do_dia()  # novidades: só as desta execução
 
     print("\n=========== O QUE MUDOU HOJE ===========")
     if hoje_mudou:

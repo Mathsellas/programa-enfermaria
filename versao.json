@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.02.5",
- "novidades": "O que mudou hoje no resumo; botão Só um paciente; pastas apagadas após 2 dias fora do censo; imagens de erro apagadas após 7 dias; aviso do Windows ao fim da rodada do meio-dia.",
+ "versao": "2026.12.02.6",
+ "novidades": "Revisão de código: Lab. Municipal só aceita PDF pedido depois do clique (evita laudo de outro atendimento), nunca clica em enviar/e-mail, impressão da janela só se for do atendimento; novidade repetida não se repete; 1ª rodada não marca todos como novos.",
  "pip": [
   "playwright",
   "keyring",
@@ -16,7 +16,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "8b44331778426b347c2479124469f4fa7822753ec00f72ce0b97d4e6ec38af39",
+  "programa_enfermaria.py": "f2ac37f823bf29c75744be03d984199b4df062ed8e427d821f5c2190512dc9e9",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }
