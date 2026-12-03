@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.02.6"              # sobe a cada atualização publicada
+VERSAO = "2026.12.03"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -1677,6 +1677,83 @@ def nome_bate(nome_lista, nome_censo, tem_nasc, minimo=0.8):
     return parecido(a, b) >= (minimo if tem_nasc else 0.9)
 
 
+def campo_usuario(p):
+    """O campo de usuário visível da tela de login (pelo nome/rótulo; senão, o último campo
+    de texto visível antes da senha)."""
+    candidatos = p.locator(
+        "input[autocomplete='username'], input[type='email'], "
+        "input[name*='user' i], input[id*='user' i], input[name*='login' i], input[id*='login' i], "
+        "input[name*='usuario' i], input[id*='usuario' i], input[placeholder*='usu' i], "
+        "input[placeholder*='login' i], input[formcontrolname*='user' i], input[formcontrolname*='login' i]")
+    for k in range(candidatos.count()):
+        c = candidatos.nth(k)
+        try:
+            if c.is_visible() and (c.get_attribute("type") or "text").lower() not in ("password", "hidden",
+                                                                                      "checkbox", "radio"):
+                return c
+        except Exception:
+            continue
+    anteriores = p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
+                           "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')"
+                           " and not(@type='submit') and not(@type='button')]")
+    for k in range(anteriores.count() - 1, -1, -1):  # o mais perto da senha primeiro
+        c = anteriores.nth(k)
+        try:
+            if c.is_visible():
+                return c
+        except Exception:
+            continue
+    return anteriores.last
+
+
+def digitar(campo, texto):
+    """Apaga o campo e digita tecla a tecla (alguns sites ignoram o texto colado de uma vez).
+    Confere no fim; se não bateu, preenche direto."""
+    campo.click()
+    campo.fill("")
+    campo.press_sequentially(texto, delay=40)
+    try:
+        if campo.input_value() != texto:
+            campo.fill(texto)
+    except Exception:
+        pass
+
+
+def entrar_com_teclado(p, usuario, senha, nome_botao):
+    senha_campo = p.locator("input[type=password]").first
+    digitar(campo_usuario(p), usuario)
+    digitar(senha_campo, senha)
+    p.wait_for_timeout(300)
+    botao = p.get_by_role("button", name=nome_botao)
+    if not botao.count():
+        botao = p.locator("input[type=submit], button[type=submit]")
+    if botao.count() and botao.first.is_visible():
+        clicar_firme(botao.first)
+    else:
+        senha_campo.press("Enter")
+    try:
+        p.wait_for_load_state("networkidle", timeout=15_000)
+    except Exception:
+        pass
+
+
+def aviso_da_tela(p):
+    """Mensagem de erro que o site mostrou no login (ex.: "Senha incorreta"), curta."""
+    try:
+        texto = p.evaluate(r"""() => {
+            const sel = '.alert, .error, .erro, .toast, .snackbar, .mat-error, mat-error, .mat-snack-bar-container,'
+                      + ' .invalid-feedback, .text-danger, .help-block, [role=alert], .swal2-popup, .notification';
+            const vistos = [...document.querySelectorAll(sel)].filter(e => e.offsetParent !== null)
+                .map(e => e.innerText.trim()).filter(Boolean);
+            if (vistos.length) return vistos[0];
+            const m = document.body.innerText.match(/[^\n]*(incorret|inv[aá]lid|invalid|bloquead|expirad|n[aã]o encontrad|tentativas)[^\n]*/i);
+            return m ? m[0] : '';
+        }""")
+    except Exception:
+        return ""
+    return re.sub(r"\s+", " ", texto or "").strip()[:120]
+
+
 class Tzion:
     """Tomografias do ICDM (Tzion Report Center)."""
     nome = "Tomografia ICDM"
@@ -1698,19 +1775,22 @@ class Tzion:
         p.wait_for_timeout(1500)
         if not self.na_tela_de_login():
             return
-        p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
-                  "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
-                  ).fill(self.usuario)
-        p.locator("input[type=password]").first.fill(self.senha)
-        botao = p.get_by_role("button", name=re.compile(r"Entrar", re.I))
-        if botao.count():
-            botao.first.click()
-        else:
-            p.locator("input[type=password]").first.press("Enter")
-        p.wait_for_load_state("domcontentloaded")
-        p.wait_for_timeout(2500)
-        if self.na_tela_de_login():
-            raise RuntimeError("o Tzion não aceitou o login (se a senha mudou, use Trocar senha na janela)")
+        try:
+            p.wait_for_load_state("networkidle", timeout=10_000)  # a tela de login monta aos poucos
+        except Exception:
+            pass
+        entrar_com_teclado(p, self.usuario, self.senha, re.compile(r"^\s*(Entrar|Acessar|Login)\s*$", re.I))
+        for _ in range(40):  # até 20 s para sair da tela de login
+            if not self.na_tela_de_login():
+                return
+            p.wait_for_timeout(500)
+        aviso = aviso_da_tela(p)
+        diagnostico_tela(getattr(self, "pasta_erros", None), "Tzion login", p,
+                         extra="o login não passou" + (f"; o site disse: {aviso}" if aviso else ""))
+        raise RuntimeError("o Tzion não aceitou o login"
+                           + (f" (o site disse: {aviso})" if aviso else "")
+                           + ". Confira se o mesmo usuário e senha entram no site pelo Chrome; "
+                             "se entrarem, use Trocar senha na janela e digite de novo")
 
     def campo_nome(self):
         return self.page.locator(
