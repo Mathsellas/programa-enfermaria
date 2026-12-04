@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.04.1",
- "novidades": "Tzion: a tela principal tem um campo de senha numa janela transparente; o programa achava que ainda estava no login. Agora só conta senha que dá para ver de verdade, e a tela principal do Tzion nunca é login. Botão Imprimir do laudo também ignora janelas transparentes.",
+ "versao": "2026.12.04.2",
+ "novidades": "Tzion: busca clica no botão certo (lupa), não nos menus Buscar de médico/convênio; filtro Semana também dentro de menu; diagnóstico da busca.",
  "pip": [
   "playwright",
   "keyring",
@@ -16,7 +16,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "212f000e045bf2262914f1199ae615dcb7b2e2deec2c1c0efebf051accd6faa9",
+  "programa_enfermaria.py": "60f7525a19313d55c2ebd6877b4dc1e8457b1777c5dbdc575e05e638db41715d",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.04.1"              # sobe a cada atualização publicada
+VERSAO = "2026.12.04.2"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -1854,16 +1854,9 @@ class Tzion:
             self.login()
         self.campo_nome().first.wait_for(timeout=TEMPO_LIMITE_MS)
         if not self.semana_ok:
-            # filtros "Semana" e "itens por página": se algum não colaborar, segue sem ele
-            # (antes, um <select> escondido travava 45 s e derrubava o login dos próximos)
-            try:
-                semana = p.get_by_label(re.compile(r"^\s*Semana\s*$", re.I))
-                if semana.count():
-                    semana.first.check(timeout=5000)
-                else:
-                    p.get_by_text(re.compile(r"^\s*Semana\s*$", re.I)).first.click(timeout=5000)
-            except Exception:
+            if not self.escolher_semana():
                 print("    imagem (Tomografia ICDM): não consegui marcar Semana, sigo com o filtro do site")
+                self.diagnostico_busca("não achei a opção Semana")
             for sel in p.locator("select").all():
                 try:
                     nums = [t.strip() for t in sel.locator("option").all_inner_texts() if t.strip().isdigit()]
@@ -1883,15 +1876,106 @@ class Tzion:
                 p.wait_for_load_state("networkidle", timeout=5000)
             except Exception:
                 pass
-        self.campo_nome().first.fill(termo)
+        campo = self.campo_nome().first
+        campo.fill(termo)
         p.evaluate("() => document.querySelectorAll('[data-pwtc]').forEach(e => e.removeAttribute('data-pwtc'))")
-        p.get_by_role("button", name=re.compile(r"Buscar", re.I)).first.click()
+        if not self.clicar_buscar():
+            campo.press("Enter")  # sem botão que dê para clicar: Enter no campo do nome
         try:
             p.wait_for_load_state("networkidle", timeout=15_000)
         except Exception:
             pass
         p.wait_for_timeout(1500)
         return p.evaluate(JS_LINHAS_TZION)
+
+    def a_vista(self, alvo):
+        try:
+            return alvo.is_visible() and alvo.evaluate(JS_DA_PRA_VER)
+        except Exception:
+            return False
+
+    def clicar_buscar(self):
+        """O botão que faz a busca (no Tzion é um link com a lupa, icon-search). Os botões
+        "Buscar" dos filtros de médico/convênio são menus (dropdown-toggle) e não servem."""
+        p = self.page
+        grupos = [
+            p.locator("a:has(i.icon-search), button:has(i.icon-search), a:has(.fa-search), "
+                      "button:has(.fa-search), a:has(.glyphicon-search), button:has(.glyphicon-search)"),
+            p.locator("button, a, input[type=submit], input[type=button], [role=button]").filter(
+                has_text=re.compile(r"^\s*(Buscar|Pesquisar)\s*$", re.I)),
+        ]
+        for grupo in grupos:
+            for k in range(min(grupo.count(), 12)):
+                b = grupo.nth(k)
+                try:
+                    if "dropdown-toggle" in (b.get_attribute("class") or "") or not self.a_vista(b):
+                        continue
+                    clicar_firme(b, tempo=5000)
+                    return True
+                except Exception:
+                    continue
+        self.diagnostico_busca("não achei o botão de buscar")
+        return False
+
+    def escolher_semana(self):
+        """Filtro de data "Semana": botão/opção à vista, ou dentro de um menu que precisa abrir."""
+        p = self.page
+        nome = re.compile(r"^\s*(Semana|[ÚU]ltim[ao]s? 7 dias|7 dias)\s*$", re.I)
+        try:
+            semana = p.get_by_label(nome)
+            for k in range(semana.count()):
+                if self.a_vista(semana.nth(k)):
+                    semana.nth(k).check(timeout=5000)
+                    return True
+        except Exception:
+            pass
+        opcoes = p.get_by_text(nome)
+
+        def clicar_opcao():
+            for k in range(min(opcoes.count(), 8)):
+                if self.a_vista(opcoes.nth(k)):
+                    clicar_firme(opcoes.nth(k), tempo=5000)
+                    return True
+            return False
+
+        try:
+            if clicar_opcao():
+                return True
+        except Exception:
+            pass
+        # dentro de um menu: abre cada menu à vista (menos os "Buscar" de médico/convênio) e procura
+        menus = p.locator(".dropdown-toggle, [data-toggle='dropdown'], [aria-haspopup='true'], select")
+        for k in range(min(menus.count(), 12)):
+            m = menus.nth(k)
+            try:
+                if not self.a_vista(m) or re.search(r"BUSCAR", sem_acento(m.inner_text(timeout=1000))):
+                    continue
+                if (m.evaluate("e => e.tagName") or "").upper() == "SELECT":
+                    textos = m.locator("option").all_inner_texts()
+                    certo = [t for t in textos if nome.match(t)]
+                    if certo:
+                        m.select_option(label=certo[0], timeout=5000)
+                        return True
+                    continue
+                clicar_firme(m, tempo=5000)
+                p.wait_for_timeout(400)
+                if clicar_opcao():
+                    return True
+                p.keyboard.press("Escape")
+                if self.a_vista(m):
+                    try:
+                        m.click(timeout=2000)  # fecha o menu aberto à toa
+                    except Exception:
+                        pass
+            except Exception:
+                continue
+        return False
+
+    def diagnostico_busca(self, motivo):
+        if getattr(self, "diag_busca", False):
+            return
+        self.diag_busca = True
+        diagnostico_tela(getattr(self, "pasta_erros", None), "Tzion busca", self.page, extra=motivo)
 
     def casar(self, pac, linhas):
         achados = []
