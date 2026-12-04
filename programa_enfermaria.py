@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.03.2"              # sobe a cada atualização publicada
+VERSAO = "2026.12.04"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -2902,22 +2902,28 @@ class Trava:
     começar enquanto você roda pela janela)."""
 
     def __init__(self):
-        self.arq = PASTA_BASE / "_rodando.trava"
+        self.arq = PASTA_BASE / ARQ_TRAVA
 
     def __enter__(self):
         PASTA_BASE.mkdir(parents=True, exist_ok=True)
         for _ in range(2):
             try:
                 fd = os.open(self.arq, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, datetime.now().isoformat().encode())
+                os.write(fd, f"{os.getpid()}|{datetime.now().isoformat()}".encode())
                 os.close(fd)
                 return self
             except FileExistsError:
                 try:
-                    idade = datetime.now().timestamp() - self.arq.stat().st_mtime
+                    marcada = self.arq.stat().st_mtime
+                    idade = datetime.now().timestamp() - marcada
+                    pid = self.arq.read_text(encoding="utf-8", errors="replace").split("|")[0].strip()
                 except OSError:
                     continue
-                if idade < HORAS_TRAVA * 3600:
+                # quem marcou ainda está aberto? (janela fechada no meio ou computador
+                # reiniciado deixam a marca para trás: essa não vale)
+                # (marca de versão antiga, sem o número do programa, também não vale)
+                vivo = processo_vivo(int(pid), desde=marcada) if pid.isdigit() else False
+                if vivo and idade < HORAS_TRAVA * 3600:
                     raise JaRodando("o programa já está rodando (outra janela ou a execução do meio-dia). "
                                     "Espere terminar e tente de novo.")
                 try:
@@ -2927,8 +2933,57 @@ class Trava:
         raise JaRodando("não consegui marcar que o programa está rodando")
 
     def __exit__(self, *_):
+        soltar_trava()
+
+
+ARQ_TRAVA = "_rodando.trava"
+
+
+def processo_vivo(pid, desde=None):
+    """O programa com esse número ainda está aberto neste computador? Se o Windows já deu
+    o mesmo número a outro programa aberto depois da marca (desde), não conta."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return k32.GetLastError() == 5  # acesso negado = existe (de outro usuário)
         try:
-            self.arq.unlink()
+            codigo = ctypes.c_ulong()
+            if k32.GetExitCodeProcess(h, ctypes.byref(codigo)) and codigo.value != 259:  # STILL_ACTIVE
+                return False
+            if desde is not None:
+                tempos = [ctypes.c_ulonglong() for _ in range(4)]
+                if k32.GetProcessTimes(h, *[ctypes.byref(t) for t in tempos]):
+                    criado = (tempos[0].value - 116444736000000000) / 1e7  # FILETIME -> segundos
+                    if criado > desde + 5:
+                        return False  # outro programa com o número reaproveitado
+            return True
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def soltar_trava():
+    """Apaga a marca de "rodando" se ela for desta execução (chamado também ao fechar a janela)."""
+    arq = PASTA_BASE / ARQ_TRAVA
+    try:
+        dono = arq.read_text(encoding="utf-8", errors="replace").split("|")[0].strip()
+    except OSError:
+        return
+    if not dono.isdigit() or int(dono) == os.getpid():  # marca antiga, sem número: também sai
+        try:
+            arq.unlink()
         except OSError:
             pass
 

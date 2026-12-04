@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.03.2",
- "novidades": "Tzion (e demais sites): o login entrava, mas um campo de senha escondido na tela principal fazia o programa achar que ainda estava no login. Agora só conta campo de senha visível.",
+ "versao": "2026.12.04",
+ "novidades": "'Já está rodando' falso: a marca de uma janela fechada no meio (ou de antes de reiniciar) não trava mais o programa.",
  "pip": [
   "playwright",
   "keyring",
@@ -9,14 +9,14 @@
  ],
  "arquivos": {
   "Abrir Programa Enfermaria.bat": "00a3103d53b81db2d9da76bf248050b46c6bb1ef36ee63ef1abe5a0fa4151292",
-  "LEIA-ME.md": "0d837f5a61b560b330343c84c6f8797c29b72c607d78dc59747d6d76e3efe925",
-  "app_enfermaria.py": "95e28eb2c21592877efdbae53d1e19d82eb830d9b289859a932439a1cb4fa266",
+  "LEIA-ME.md": "db51efd07bb97ec715e1e59650284c157dc33bb1f3edea25ca51bb9016303dfb",
+  "app_enfermaria.py": "01b136df0f9a17b68cea7230eb029dfbba3a8bee6a201f3d1550a10704481a5f",
   "atualizador.py": "d9abfcbf0cd2c3f286e345e3cc00fb6303b0f22b1c1acd3f41c158010d08c1ca",
   "baixar-boletins.bat": "06ceb27a262428a71e742d6b616cf009eae13e664562ce3b8bf1aefacd16d1cf",
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "5fbb935102d3f18a9065833360b0464b2dabe6272a5b5928f4f0e3be83366b20",
+  "programa_enfermaria.py": "b01c94e5fe614138b156ac9876fbeebc6bf5ebfa471c07b19579a9972a24313b",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

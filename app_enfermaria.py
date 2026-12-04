@@ -706,6 +706,8 @@ class App:
         if self.rodando and not messagebox.askyesno(
                 "Sair", "O programa ainda está baixando. Quer parar e fechar mesmo assim?"):
             return
+        if self.rodando:
+            prog.soltar_trava()  # parou no meio: não deixa a marca de "rodando" para trás
         self.root.destroy()
         os._exit(0)
 

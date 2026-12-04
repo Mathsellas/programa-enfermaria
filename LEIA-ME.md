@@ -126,6 +126,7 @@ A versão instalada aparece no canto de cima da janela.
 
 - **Mudou alguma senha:** na janela, clique em **Trocar senha** e escolha o sistema.
 - **Algum paciente FALHOU:** em `Pacientes UPA\_erros` ficam imagens da tela na hora da falha e um `_diagnostico.txt` (este só com nomes de menu e endereços, sem dados de paciente). Olhe e **apague as imagens depois**, porque elas têm dados de paciente (de qualquer jeito, elas são apagadas sozinhas depois de 7 dias).
+- **"O programa já está rodando" sem nada aberto:** a partir da versão 2026.12.04 isso se resolve sozinho (a marca de uma janela fechada no meio, ou de antes de reiniciar o computador, não vale). Em versão antiga, apague `Pacientes UPA\_rodando.trava`.
 - **A execução do meio-dia não rodou:** confira se a caixinha "Rodar sozinho todo dia às 12:00" está marcada e se o computador estava com o seu usuário aberto. Se ela não deixar marcar, rode o `instalar.bat` de novo.
 - **"Não achei pacientes":** faltou copiar o censo (passo 2). Também dá pra escrever um `lista.txt` na pasta do programa, uma linha por paciente: `NÚMERO NOME DO PACIENTE DD/MM/AAAA`.
 
