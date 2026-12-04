@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.04",
- "novidades": "'Já está rodando' falso: a marca de uma janela fechada no meio (ou de antes de reiniciar) não trava mais o programa.",
+ "versao": "2026.12.04.1",
+ "novidades": "Tzion: a tela principal tem um campo de senha numa janela transparente; o programa achava que ainda estava no login. Agora só conta senha que dá para ver de verdade, e a tela principal do Tzion nunca é login. Botão Imprimir do laudo também ignora janelas transparentes.",
  "pip": [
   "playwright",
   "keyring",
@@ -16,7 +16,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "b01c94e5fe614138b156ac9876fbeebc6bf5ebfa471c07b19579a9972a24313b",
+  "programa_enfermaria.py": "212f000e045bf2262914f1199ae615dcb7b2e2deec2c1c0efebf051accd6faa9",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.04"              # sobe a cada atualização publicada
+VERSAO = "2026.12.04.1"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -384,7 +384,7 @@ class Sisreg:
         self.senha = senha
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]:visible").count() > 0
+        return senhas_na_tela(self.page) > 0
 
     def login(self):
         p = self.page
@@ -394,13 +394,13 @@ class Sisreg:
         campo_usuario = p.locator(
             "input[name=usuario], input[type=text]:visible").first
         campo_usuario.fill(self.usuario)
-        p.locator("input[type=password]:visible").first.fill(self.senha)
+        campo_senha(p).fill(self.senha)
         botao = p.locator(
             "input[type=submit], button[type=submit], input[value*=ntrar i], button:has-text('ntrar')")
         if botao.count():
             botao.first.click()
         else:
-            p.locator("input[type=password]:visible").first.press("Enter")
+            campo_senha(p).press("Enter")
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(1500)
         if self.na_tela_de_login():
@@ -639,7 +639,8 @@ JS_ESTRUTURA = r"""(raiz) => {
         'modal dialog dropdown toggle tooltip table row col sm md lg xs show fade in active disabled primary ' +
         'secondary success info warning danger default link outline pdf file eye search download-alt ' +
         'mat icon button button-icon cursor pointer text center right left card cards num top item list badge ' +
-        'label header body footer content container wrapper actions action html php aspx index login').split(' '));
+        'label header body footer content container wrapper actions action html php aspx index login ' +
+        'password text radio checkbox submit hidden email senha usuario user username').split(' '));
     const norm = w => w.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
     const filtra = s => (s || '').replace(/\s+/g, ' ').trim().split(/([\s\/|:,;()\[\]"'=]+)/)
         .map(w => /^[\s\/|:,;()\[\]"'=]*$/.test(w) ? w : (VOCAB.has(norm(w)) || /^[a-z]+(-[a-z]+)+$/.test(w) ? w : '…'))
@@ -647,10 +648,10 @@ JS_ESTRUTURA = r"""(raiz) => {
     const caminho = s => { try { return new URL(s, location.href).pathname.replace(/[^\/]+/g, w => filtra(w)); }
                           catch (e) { return '…'; } };
     const attrs = ['title', 'data-original-title', 'data-bs-original-title', 'aria-label', 'mattooltip',
-                   'class', 'href', 'role', 'type', 'target'];
+                   'class', 'href', 'role', 'type', 'target', 'name', 'placeholder'];
     const el = raiz || document.body;
     const sel = 'button, a, i, img, svg, mat-icon, [title], [data-original-title], [data-bs-original-title],' +
-                ' [aria-label], [role=button], [onclick], th, label, iframe, embed, object, .modal, [class*=modal]';
+                ' [aria-label], [role=button], [onclick], th, label, iframe, embed, object, .modal, [class*=modal], input';
     const out = [];
     el.querySelectorAll(sel).forEach(e => {
         if (out.length >= 250) return;
@@ -661,12 +662,60 @@ JS_ESTRUTURA = r"""(raiz) => {
         if (e.hasAttribute('onclick')) a.push('onclick');
         const tag = e.tagName.toLowerCase();
         const rotulo = ['th', 'label', 'button'].includes(tag) ? ` texto="${filtra(e.innerText)}"` : '';
-        const vis = e.offsetParent === null && tag !== 'iframe' ? ' (escondido)' : '';
+        // escondido: sem lugar na tela, ou dentro de algo transparente (o valor dos campos nunca é lido)
+        let transparente = false;
+        for (let a = e; a && a.nodeType === 1; a = a.parentElement)
+            if (parseFloat(getComputedStyle(a).opacity) < 0.1) { transparente = true; break; }
+        const vis = (e.offsetParent === null && tag !== 'iframe') ? ' (escondido)'
+                  : (transparente ? ' (transparente)' : '');
         out.push(`${tag} ${a.join(' ')}${rotulo}${vis}`);
     });
     return out;
 }"""
 
+
+
+# Campo de senha que uma pessoa vê de verdade: com tamanho, dentro da página (não jogado
+# para cima/esquerda), sem display:none/visibility:hidden e sem nenhum "pai" transparente.
+# (O Tzion deixa um campo de senha numa janela transparente na tela principal.)
+JS_SENHAS_NA_TELA = r"""() => {
+    let n = 0;
+    document.querySelectorAll('input[type=password]').forEach(e => {
+        e.removeAttribute('data-pwsenha');
+        const r = e.getBoundingClientRect();
+        if (r.width < 2 || r.height < 2 || r.bottom + scrollY <= 0 || r.right + scrollX <= 0) return;
+        for (let a = e; a && a.nodeType === 1; a = a.parentElement) {
+            const st = getComputedStyle(a);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.1) return;
+        }
+        e.setAttribute('data-pwsenha', '1');
+        n++;
+    });
+    return n;
+}"""
+
+
+JS_DA_PRA_VER = r"""(e) => {
+    for (let a = e; a && a.nodeType === 1; a = a.parentElement) {
+        const st = getComputedStyle(a);
+        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.1) return false;
+    }
+    const r = e.getBoundingClientRect();
+    return r.width > 1 && r.height > 1 && r.bottom + scrollY > 0 && r.right + scrollX > 0;
+}"""
+
+
+def senhas_na_tela(p):
+    try:
+        return p.evaluate(JS_SENHAS_NA_TELA)
+    except Exception:
+        return 0
+
+
+def campo_senha(p):
+    if senhas_na_tela(p):
+        return p.locator("input[data-pwsenha]").first
+    return p.locator("input[type=password]:visible").first
 
 
 def clicar_firme(alvo, tempo=10_000):
@@ -741,7 +790,7 @@ class LaborClinico:
 
     # ---------------------------------------------------------------- login
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]:visible").count() > 0
+        return senhas_na_tela(self.page) > 0
 
     def fechar_aviso(self, espera=6000):
         """Fecha o aviso da LGPD clicando em ACESSAR MEUS RESULTADOS."""
@@ -759,7 +808,7 @@ class LaborClinico:
         if not self.na_tela_de_login():
             self.fechar_aviso()
             return
-        senha = p.locator("input[type=password]:visible").first
+        senha = campo_senha(p)
         usuario = p.locator(
             "xpath=(//input[@type='password'])[1]/preceding::input"
             "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]")
@@ -1133,7 +1182,7 @@ class ResultNet:
         self.diag_feito = False
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]:visible").count() > 0
+        return senhas_na_tela(self.page) > 0
 
     def login(self):
         p = self.page
@@ -1144,12 +1193,12 @@ class ResultNet:
         p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
                   "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
                   ).fill(self.usuario)
-        p.locator("input[type=password]:visible").first.fill(self.senha)
+        campo_senha(p).fill(self.senha)
         botao = p.get_by_role("button", name=re.compile(r"^\s*Acessar\s*$", re.I))
         if botao.count():
             botao.first.click()
         else:
-            p.locator("input[type=password]:visible").first.press("Enter")
+            campo_senha(p).press("Enter")
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(1500)
         if self.na_tela_de_login():
@@ -1693,7 +1742,8 @@ def campo_usuario(p):
                 return c
         except Exception:
             continue
-    anteriores = p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
+    senha = "//input[@data-pwsenha]" if senhas_na_tela(p) else "//input[@type='password']"
+    anteriores = p.locator(f"xpath=({senha})[1]/preceding::input"
                            "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')"
                            " and not(@type='submit') and not(@type='button')]")
     for k in range(anteriores.count() - 1, -1, -1):  # o mais perto da senha primeiro
@@ -1720,7 +1770,7 @@ def digitar(campo, texto):
 
 
 def entrar_com_teclado(p, usuario, senha, nome_botao):
-    senha_campo = p.locator("input[type=password]:visible").first
+    senha_campo = campo_senha(p)
     digitar(campo_usuario(p), usuario)
     digitar(senha_campo, senha)
     p.wait_for_timeout(300)
@@ -1766,7 +1816,9 @@ class Tzion:
         self.semana_ok = False
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]:visible").count() > 0
+        if re.search(r"/main\.html", self.page.url or "", re.I):
+            return False  # tela principal do Tzion (tem campos de senha escondidos em janelas)
+        return senhas_na_tela(self.page) > 0
 
     def login(self):
         p = self.page
@@ -1952,14 +2004,18 @@ def capturar_documento(ctx, p, botao, aceita_html=True, pasta_erros=None, nome_d
                 break
             # assistente de impressão: confirma (Imprimir / Gerar / Visualizar / OK), nunca "enviar"
             if confirmou < 2:
-                dialogo = p.locator("[role=dialog]:visible, .modal:visible, .k-window:visible")
-                if dialogo.count():
-                    ok = dialogo.first.get_by_role("button", name=re.compile(
-                        r"imprimir|gerar|visualizar|baixar|download|pdf|^\s*ok\s*$|confirmar", re.I))
-                    ok = ok.filter(has_not_text=re.compile(r"enviar|e-?mail|whats|compartilh|share|sms", re.I))
-                    if ok.count():
-                        ok.first.click()
-                        confirmou += 1
+                # em qualquer janela aberta de verdade (o Tzion tem janelas transparentes "abertas")
+                ok = p.locator("[role=dialog], .modal, .k-window").get_by_role("button", name=re.compile(
+                    r"imprimir|gerar|visualizar|baixar|download|pdf|^\s*ok\s*$|confirmar", re.I))
+                ok = ok.filter(has_not_text=re.compile(r"enviar|e-?mail|whats|compartilh|share|sms", re.I))
+                for k in range(min(ok.count(), 10)):
+                    try:
+                        if ok.nth(k).is_visible() and ok.nth(k).evaluate(JS_DA_PRA_VER):
+                            clicar_firme(ok.nth(k), tempo=5000)
+                            confirmou += 1
+                            break
+                    except Exception:
+                        continue
         if not dados or not dados.startswith(b"%PDF"):
             if pasta_erros and nome_diag and nome_diag not in _diagnosticos_feitos:
                 _diagnosticos_feitos.add(nome_diag)
@@ -2297,7 +2353,7 @@ class Dis:
         self.senha = senha
 
     def na_tela_de_login(self):
-        return self.page.locator("input[type=password]:visible").count() > 0
+        return senhas_na_tela(self.page) > 0
 
     def login(self):
         p = self.page
@@ -2308,12 +2364,12 @@ class Dis:
         p.locator("xpath=(//input[@type='password'])[1]/preceding::input"
                   "[not(@type='hidden') and not(@type='checkbox') and not(@type='radio')][1]"
                   ).fill(self.usuario)
-        p.locator("input[type=password]:visible").first.fill(self.senha)
+        campo_senha(p).fill(self.senha)
         botao = p.get_by_role("button", name=re.compile(r"Acessar|Entrar", re.I))
         if botao.count():
             botao.first.click()
         else:
-            p.locator("input[type=password]:visible").first.press("Enter")
+            campo_senha(p).press("Enter")
         p.wait_for_load_state("domcontentloaded")
         p.wait_for_timeout(2500)
         if self.na_tela_de_login():
