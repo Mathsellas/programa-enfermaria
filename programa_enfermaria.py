@@ -41,7 +41,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.04.2"              # sobe a cada atualização publicada
+VERSAO = "2026.12.12"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -718,6 +718,44 @@ def campo_senha(p):
     return p.locator("input[type=password]:visible").first
 
 
+JS_PROXIMA_PAGINA = r"""() => {
+    // botão "próxima página" de uma lista paginada (que não esteja desativado)
+    const ok = e => e.offsetParent !== null && !e.disabled && !e.classList.contains('disabled')
+        && !(e.parentElement && e.parentElement.classList.contains('disabled'))
+        && e.getAttribute('aria-disabled') !== 'true';
+    const cands = [...document.querySelectorAll('a, button, li, span[role=button]')].filter(e => {
+        const t = (e.innerText || '').trim(), r = (e.getAttribute('aria-label') || e.title || '');
+        // só dentro de um paginador (ou com rótulo de próxima página), nunca um "Próximo" de assistente
+        const pag = e.closest('.pagination, .pager, .dataTables_paginate, mat-paginator, nav, ' +
+                              '[class*=paginat], [class*=pager], [class*=paginac], [class*=pagina]');
+        return (pag && (/^(pr[oó]xim[ao]|seguinte|next|›|»|>)$/i.test(t) || e.classList.contains('next')))
+            || /pr[oó]xima p[aá]gina|next page/i.test(r);
+    }).filter(ok);
+    document.querySelectorAll('[data-pwprox]').forEach(e => e.removeAttribute('data-pwprox'));
+    if (!cands.length) return false;
+    const b = cands[0].matches('li') ? (cands[0].querySelector('a, button') || cands[0]) : cands[0];
+    b.setAttribute('data-pwprox', '1');
+    return true;
+}"""
+
+
+def proxima_pagina(p, assinatura):
+    """Vai para a próxima página da lista, se houver. Devolve True se a lista mudou."""
+    try:
+        if not p.evaluate(JS_PROXIMA_PAGINA):
+            return False
+        antes = p.evaluate(assinatura)
+        clicar_firme(p.locator("[data-pwprox]").first, tempo=5000)
+        for _ in range(20):  # até 10 s para a lista mudar
+            p.wait_for_timeout(500)
+            if p.evaluate(assinatura) != antes:
+                p.wait_for_timeout(500)
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def clicar_firme(alvo, tempo=10_000):
     """Clique normal; se algo estiver por cima ou o elemento não "parecer" clicável,
     tenta forçar e, por último, dispara o clique direto no elemento."""
@@ -925,15 +963,22 @@ class LaborClinico:
         partes = sem_acento(pac["nome"]).split()
         termos = [partes[0]] + ([" ".join(partes)] if len(partes) > 1 else [])
         por_pedido = {}
+        assinatura = "() => (document.body.innerText.match(/\\d{8,}/g) || []).join(',')"
         for termo in termos:
             self.filtrar(termo)
             cartoes = self.cartoes()
-            for a in self.casar(pac, cartoes):
-                a["termo"] = termo
-                por_pedido.setdefault(a["pedido"], a)
-            if not self.lista_cortada(len(cartoes)):
+            total = len(cartoes)
+            for _ in range(15):  # lista em várias páginas: junta todas (os pedidos novos podem
+                for a in self.casar(pac, cartoes):  # estar fora da primeira)
+                    a["termo"] = termo
+                    por_pedido.setdefault(a["pedido"], a)
+                if not proxima_pagina(self.page, assinatura):
+                    break
+                cartoes = self.page.evaluate(JS_CARTOES)
+                total += len(cartoes)
+            if total and not self.lista_cortada(total):
                 break
-        return sorted(por_pedido.values(), key=lambda a: a["entrada"], reverse=True)
+        return sorted(por_pedido.values(), key=lambda a: (a["entrada"], a["pedido"]), reverse=True)
 
     # ---------------------------------------------------------------- laudo
     def abrir_pedido(self, pedido, termo):
@@ -943,6 +988,12 @@ class LaborClinico:
             self.filtrar(termo)
         dados = self.cartoes()
         alvo = [c for c in dados if c["pedido"] == pedido]
+        assinatura = "() => (document.body.innerText.match(/\\d{8,}/g) || []).join(',')"
+        for _ in range(15):  # pode estar numa página seguinte da lista
+            if alvo or not proxima_pagina(p, assinatura):
+                break
+            dados = p.evaluate(JS_CARTOES)
+            alvo = [c for c in dados if c["pedido"] == pedido]
         if not alvo:
             raise RuntimeError("pedido não apareceu na lista")
         novas = []
@@ -1098,7 +1149,9 @@ class LaborClinico:
         peds = self.cartoes_do_paciente(pac)
         for ped in peds:
             ped["fonte"] = self
-            ped["ordem"] = datetime.combine(ped["entrada"], time())
+            # mesmo dia: o número do pedido maior é o mais novo
+            ped["ordem"] = datetime.combine(ped["entrada"], time()) + timedelta(
+                microseconds=int(ped["pedido"][-6:]) if ped["pedido"][-6:].isdigit() else 0)
         return peds
 
     def situacao(self):
@@ -1263,24 +1316,44 @@ class ResultNet:
         self.page.wait_for_timeout(1200)
         return self.page.evaluate(JS_LINHAS_RESULTNET)
 
+    ASSINATURA = "() => [...document.querySelectorAll('table tbody tr')].map(t => t.innerText).join('|').slice(0, 4000)"
+
+    def linhas_de_todas_as_paginas(self, termo):
+        """Pesquisa e junta as linhas de todas as páginas da tabela (até 15). Cada linha
+        guarda em que página estava, para abrir o laudo depois."""
+        linhas = []
+        for pagina in range(15):
+            lote = self.buscar(termo) if pagina == 0 else self.page.evaluate(JS_LINHAS_RESULTNET)
+            for lin in lote:
+                lin["pagina"] = pagina
+            linhas += lote
+            if not proxima_pagina(self.page, self.ASSINATURA):
+                break
+        return linhas
+
     def candidatos(self, pac):
-        termo = sem_acento(pac["nome"]).split()[0]
+        """Pedidos do paciente. Pesquisa pelo nome completo (lista curta, sem os pedidos de
+        outras pessoas com o mesmo primeiro nome empurrando os novos para outra página) e
+        também pelo primeiro nome (aguenta diferença de grafia no resto do nome)."""
+        partes = sem_acento(pac["nome"]).split()
+        termos = ([" ".join(partes)] if len(partes) > 1 else []) + [partes[0]]
         minimo = 0.75 if pac.get("nasc") else 0.85  # com nascimento, confere de novo no laudo
-        achados = []
-        for lin in self.buscar(termo):
-            if parecido(lin["nome"], pac["nome"]) < minimo:
-                continue
-            m = re.search(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?", lin["quando"])
-            if not m:
-                continue
-            quando = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
-                              int(m.group(4) or 0), int(m.group(5) or 0))
-            status = sem_acento(lin.get("status", ""))
-            pronto = not status or bool(re.search(r"DISPON|PARCIA|LIBERAD|CONCLU|FINALIZ|IMPRESS", status))
-            achados.append({"pedido": lin["atend"], "entrada": quando.date(), "ordem": quando,
-                            "termo": termo, "fonte": self, "sem_resultado": not pronto,
-                            "status": status})
-        return achados
+        achados = {}
+        for termo in termos:
+            for lin in self.linhas_de_todas_as_paginas(termo):
+                if lin["atend"] in achados or parecido(lin["nome"], pac["nome"]) < minimo:
+                    continue
+                m = re.search(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?", lin["quando"])
+                if not m:
+                    continue
+                quando = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
+                                  int(m.group(4) or 0), int(m.group(5) or 0))
+                status = sem_acento(lin.get("status", ""))
+                pronto = not status or bool(re.search(r"DISPON|PARCIA|LIBERAD|CONCLU|FINALIZ|IMPRESS", status))
+                achados[lin["atend"]] = {"pedido": lin["atend"], "entrada": quando.date(), "ordem": quando,
+                                         "termo": termo, "pagina": lin.get("pagina", 0), "fonte": self,
+                                         "sem_resultado": not pronto, "status": status}
+        return list(achados.values())
 
     def arquivo(self, ped):
         return f"LAB {ped['entrada']:%d-%m-%Y} {ped['pedido']}.pdf"
@@ -1309,6 +1382,10 @@ class ResultNet:
         p = self.page
         self.buscar(ped["termo"])
         linha = p.locator(f"tr[data-pwrow='{ped['pedido']}']")
+        for _ in range(15):  # o atendimento pode estar numa página seguinte da tabela
+            if linha.count() or not proxima_pagina(p, self.ASSINATURA):
+                break
+            p.evaluate(JS_LINHAS_RESULTNET)  # marca as linhas desta página
         if not linha.count():
             raise RuntimeError("atendimento não apareceu na pesquisa")
         alvo = self.botao_laudo(linha)
@@ -1509,6 +1586,34 @@ def chave_exame(lab, ped):
     return f"{lab.nome}|{ped['pedido']}"
 
 
+def tirar_laudos_antigos(pasta, os_tres, rotulo):
+    """A pasta fica só com os laudos de laboratório dos 3 pedidos mais recentes. Um laudo de
+    pedido mais antigo que esses 3 sai, mas só quando os 3 mais recentes já têm laudo
+    salvo (pedido ainda sem resultado não tira o laudo de ninguém)."""
+    if len(os_tres) < QUANTOS_EXAMES:
+        return
+    ids = {p["pedido"] for p in os_tres}
+    salvos = [p for p in os_tres if any(pasta.glob(f"LAB * {p['pedido']}.pdf"))]
+    if len(salvos) < QUANTOS_EXAMES:
+        return
+    limite = min(p["entrada"] for p in os_tres)
+    for arq in pasta.glob("LAB *.pdf"):
+        m = re.match(r"LAB (\d{2}-\d{2}-\d{4}) (\S+?)(?: \(\d+\))?\.pdf$", arq.name)
+        if not m or m.group(2) in ids:
+            continue
+        try:
+            quando = datetime.strptime(m.group(1), "%d-%m-%Y").date()
+        except ValueError:
+            continue
+        if quando > limite:
+            continue  # mais novo que os 3 (não deveria acontecer): não mexe
+        try:
+            arq.unlink()
+            print(f"    exames: laudo antigo saiu da pasta (pedido de {quando:%d/%m}, fora dos 3 mais recentes)")
+        except OSError:
+            pass
+
+
 def ja_baixado(reg, pasta, lab, ped):
     """True se este pedido já foi baixado inteiro antes e não mudou desde então.
     Pedido que estava com resultado parcial é baixado de novo quando a situação muda."""
@@ -1606,7 +1711,7 @@ def etapa_exames(labs, pac, pasta, reg=None):
             return ("falha", str(e).splitlines()[0][:150])
         return ("baixado", salvos, falhas)
 
-    contados, k = 0, 0
+    contados, k, os_tres = 0, 0, []
     while contados < QUANTOS_EXAMES and k < len(pedidos):
         # os próximos que faltam para completar 3 vão juntos, cada um no seu laboratório
         lote = pedidos[k:k + QUANTOS_EXAMES - contados]
@@ -1622,6 +1727,7 @@ def etapa_exames(labs, pac, pasta, reg=None):
             if r[0] == "outro":
                 continue  # homônimo não conta: o próximo pedido entra no lugar
             contados += 1  # os 3 mais recentes contam mesmo sem resultado ainda
+            os_tres.append(ped)
             if r[0] == "ja":
                 ja += 1
             elif r[0] == "pendente":
@@ -1656,6 +1762,8 @@ def etapa_exames(labs, pac, pasta, reg=None):
                 if not salvos and not falhas:
                     res["aguardando"].append(f"{rotulo} ({quando})")
                     print(f"    exames: pedido de {quando} ainda sem resultado")
+    if not res["falhas"]:  # com a lista completa dos dois laboratórios: tira os laudos antigos
+        tirar_laudos_antigos(pasta, os_tres, rotulo)
     if not (pend or res["exames"] or res["aguardando"] or res["falhas"] or contados):
         res["sem_exame"].append(rotulo)
         print("    exames: nenhum pedido deste paciente nos laboratórios (só homônimos)")
@@ -3132,8 +3240,8 @@ def executar(fazer_boletim, fazer_exames, texto_censo=None, perguntar=None, esco
              abrir_pasta=True, automatico=False, andamento=None, so_sisreg=None):
     """Roda tudo. A janela (app_enfermaria.py) passa perguntar/escolher próprios;
     no console são usados input() e getpass. automatico=True (meio-dia): não pergunta
-    nada, usa só senhas guardadas e o último censo lido. so_sisreg: roda só esse paciente
-    (e não apaga pasta de ninguém). Devolve o resumo."""
+    nada, usa só senhas guardadas e o último censo lido. so_sisreg: número SISREG (ou lista
+    de números) dos pacientes escolhidos; roda só eles e não apaga pasta de ninguém. Devolve o resumo."""
     if automatico:
         perguntar = lambda sistema: None  # noqa: E731
         escolher = lambda itens: None  # noqa: E731
@@ -3152,11 +3260,12 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
               "(ou escreva em lista.txt uma linha por paciente: NÚMERO NOME DD/MM/AAAA)")
         return
     if so_sisreg:
-        pacientes = [p for p in pacientes if p["sisreg"] == so_sisreg]
+        escolhidos = {so_sisreg} if isinstance(so_sisreg, str) else set(so_sisreg)
+        pacientes = [p for p in pacientes if p["sisreg"] in escolhidos]
         if not pacientes:
-            print("Esse paciente não está mais no censo copiado.")
+            print("Os pacientes escolhidos não estão mais no censo copiado.")
             return
-        print(f"Só um paciente: {nome_curto(pacientes[0]['nome'])}.")
+        print(f"Só os escolhidos ({len(pacientes)}): " + ", ".join(nome_curto(p["nome"]) for p in pacientes) + ".")
     else:
         print(f"{len(pacientes)} paciente(s) pendente(s) encontrados ({origem}).")
 

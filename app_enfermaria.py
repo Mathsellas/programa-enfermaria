@@ -199,7 +199,7 @@ class App:
         self.bt_bol = ttk.Button(botoes, text="Só boletins SISREG", command=lambda: self.iniciar(True, False))
         self.bt_ex = ttk.Button(botoes, text="Só exames (laboratório e imagem)",
                                 command=lambda: self.iniciar(False, True))
-        self.bt_um = ttk.Button(botoes, text="Só um paciente...", command=self.iniciar_um)
+        self.bt_um = ttk.Button(botoes, text="Escolher pacientes...", command=self.iniciar_um)
         for b in (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_um):
             b.pack(side="left", padx=(0, 8))
 
@@ -277,52 +277,74 @@ class App:
         self.comecar(fazer_boletim, fazer_exames, len(pacientes))
 
     def iniciar_um(self):
-        """Baixa tudo (boletim, laboratório e imagem) de um paciente só, escolhido do censo copiado."""
+        """Baixa tudo (boletim, laboratório e imagem) só dos pacientes escolhidos no censo copiado."""
         if self.rodando:
             return
         pacientes = self.ler_censo()
         if not pacientes:
             return
-        escolhido = self.dialogo_um_paciente(pacientes)
-        if escolhido:
-            self.comecar(True, True, 1, so_sisreg=escolhido)
+        escolhidos = self.dialogo_pacientes(pacientes)
+        if escolhidos:
+            self.comecar(True, True, len(escolhidos), so_sisreg=escolhidos)
 
-    def dialogo_um_paciente(self, pacientes):
-        janela = self.dialogo_base("Só um paciente")
+    def dialogo_pacientes(self, pacientes):
+        """Lista do censo com uma caixinha por paciente. Devolve os números SISREG marcados."""
+        janela = self.dialogo_base("Escolher pacientes")
         janela.resizable(True, True)
         resposta = {}
         quadro = ttk.Frame(janela, padding=18)
         quadro.pack(fill="both", expand=True)
-        ttk.Label(quadro, text="Escolha o paciente (baixa boletim, laboratório e imagem só dele):",
+        ttk.Label(quadro, text="Marque os pacientes (baixa boletim, laboratório e imagem só deles):",
                   style="Passo.TLabel").pack(anchor="w")
         meio = ttk.Frame(quadro)
         meio.pack(fill="both", expand=True, pady=10)
-        lista = tk.Listbox(meio, height=min(14, len(pacientes)), width=56, font=("Segoe UI", 10),
-                           activestyle="none", exportselection=False)
-        rolagem = ttk.Scrollbar(meio, command=lista.yview)
-        lista.configure(yscrollcommand=rolagem.set)
-        lista.pack(side="left", fill="both", expand=True)
-        if len(pacientes) > 14:
+        area = tk.Canvas(meio, bg=COR_FUNDO, highlightthickness=0, width=560,
+                         height=min(360, 28 * len(pacientes) + 10))
+        rolagem = ttk.Scrollbar(meio, command=area.yview)
+        lista = ttk.Frame(area)
+        lista.bind("<Configure>", lambda e: area.configure(scrollregion=area.bbox("all")))
+        area.create_window((0, 0), window=lista, anchor="nw")
+        area.configure(yscrollcommand=rolagem.set)
+        area.pack(side="left", fill="both", expand=True)
+        if len(pacientes) > 12:
             rolagem.pack(side="left", fill="y")
+            area.bind_all("<MouseWheel>", lambda e: area.yview_scroll(int(-e.delta / 120), "units"))
         ordem = sorted(pacientes, key=lambda p: prog.sem_acento(p["nome"]))
+        marcas = []
         for p in ordem:
+            v = tk.BooleanVar(value=False)
             # nascimento junto para separar homônimos
-            lista.insert("end", p["nome"] + (f"   (nasc. {p['nasc']:%d/%m/%Y})" if p.get("nasc") else ""))
+            texto = p["nome"] + (f"   (nasc. {p['nasc']:%d/%m/%Y})" if p.get("nasc") else "")
+            ttk.Checkbutton(lista, text=texto, variable=v).pack(anchor="w", pady=1)
+            marcas.append(v)
 
-        def ok(_=None):
-            sel = lista.curselection()
-            if sel:
-                resposta["r"] = ordem[sel[0]]["sisreg"]
+        def baixar(_=None):
+            marcados = [p["sisreg"] for p, v in zip(ordem, marcas) if v.get()]
+            if marcados:
+                resposta["r"] = marcados
                 janela.destroy()
 
-        lista.bind("<Double-Button-1>", ok)
-        janela.bind("<Return>", ok)
-        linha = ttk.Frame(quadro)
+        def fechar():
+            try:
+                area.unbind_all("<MouseWheel>")
+            except tk.TclError:
+                pass
+            janela.destroy()
+
+        linha = ttk.Frame(janela, padding=(18, 0, 18, 14))
         linha.pack(fill="x")
-        ttk.Button(linha, text="Baixar deste paciente", style="Principal.TButton", command=ok).pack(side="right")
-        ttk.Button(linha, text="Cancelar", command=janela.destroy).pack(side="right", padx=8)
-        lista.focus_set()
+        ttk.Button(linha, text="Marcar todos", command=lambda: [v.set(True) for v in marcas]).pack(side="left")
+        ttk.Button(linha, text="Desmarcar", command=lambda: [v.set(False) for v in marcas]).pack(
+            side="left", padx=8)
+        ttk.Button(linha, text="Baixar dos marcados", style="Principal.TButton", command=baixar).pack(side="right")
+        ttk.Button(linha, text="Cancelar", command=fechar).pack(side="right", padx=8)
+        janela.bind("<Return>", baixar)
+        janela.protocol("WM_DELETE_WINDOW", fechar)
         self.root.wait_window(janela)
+        try:
+            area.unbind_all("<MouseWheel>")
+        except tk.TclError:
+            pass
         return resposta.get("r")
 
     def comecar(self, fazer_boletim, fazer_exames, quantos, so_sisreg=None):

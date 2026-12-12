@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.04.2",
- "novidades": "Tzion: busca clica no botão certo (lupa), não nos menus Buscar de médico/convênio; filtro Semana também dentro de menu; diagnóstico da busca.",
+ "versao": "2026.12.12",
+ "novidades": "Laboratório: pedido novo não era baixado quando estava em outra página da lista (busca agora junta todas as páginas e, no Lab. Municipal, pesquisa pelo nome completo); a pasta fica só com os laudos dos 3 pedidos mais recentes. Botão Escolher pacientes (vários de uma vez).",
  "pip": [
   "playwright",
   "keyring",
@@ -9,14 +9,14 @@
  ],
  "arquivos": {
   "Abrir Programa Enfermaria.bat": "00a3103d53b81db2d9da76bf248050b46c6bb1ef36ee63ef1abe5a0fa4151292",
-  "LEIA-ME.md": "db51efd07bb97ec715e1e59650284c157dc33bb1f3edea25ca51bb9016303dfb",
-  "app_enfermaria.py": "01b136df0f9a17b68cea7230eb029dfbba3a8bee6a201f3d1550a10704481a5f",
+  "LEIA-ME.md": "27d243335d351a6db5ca5f6f5c5612c061530c6ea406af8ce958f1af85e19b68",
+  "app_enfermaria.py": "7e53ff9425a27b95c3863f267dc52af6f2c5eff2f457d20e95e4ee1c11ddd06a",
   "atualizador.py": "d9abfcbf0cd2c3f286e345e3cc00fb6303b0f22b1c1acd3f41c158010d08c1ca",
   "baixar-boletins.bat": "06ceb27a262428a71e742d6b616cf009eae13e664562ce3b8bf1aefacd16d1cf",
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "60f7525a19313d55c2ebd6877b4dc1e8457b1777c5dbdc575e05e638db41715d",
+  "programa_enfermaria.py": "85bfa61a74a8edb1ad5b40b04be1821651c9037730310ed4d314b0c709615d6a",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

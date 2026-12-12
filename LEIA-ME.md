@@ -26,7 +26,7 @@ Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO
    - **Baixar tudo**: boletins e exames;
    - **Só boletins SISREG**;
    - **Só exames (laboratório e imagem)**;
-   - **Só um paciente...**: abre a lista do censo, você escolhe um paciente (o nascimento aparece ao lado, para separar homônimos) e ele baixa boletim, laboratório e imagem só dele. Bom para quem acabou de chegar ou quando o laboratório acabou de liberar algo. Esse modo nunca apaga pasta de ninguém.
+   - **Escolher pacientes...**: abre a lista do censo com uma caixinha por paciente (o nascimento aparece ao lado, para separar homônimos). Marque um ou vários e ele baixa boletim, laboratório e imagem só deles. Bom para quem acabou de chegar ou quando o laboratório acabou de liberar algo. Esse modo nunca apaga pasta de ninguém.
 6. Na primeira vez abre uma caixinha pedindo usuário e senha de cada sistema. Com **Guardar neste computador** marcado, a senha fica no **Gerenciador de Credenciais do Windows**, só neste computador. **Pular este sistema** deixa aquele site de fora naquele dia.
 7. A barra mostra em qual paciente ele está, e o quadro mostra o que foi salvo (verde), o que precisa de atenção (laranja) e o que falhou (vermelho). No fim aparece **O QUE MUDOU HOJE** e depois o resumo.
 8. Se houver exame com mais de 5 dias, abre uma caixinha com a lista para você marcar quais quer baixar.
@@ -93,6 +93,8 @@ Para não pegar exame de **homônimo**, ele confere a **data de nascimento do ce
 
 - **Labor Clínico:** entra como Convênio, passa pelo aviso da LGPD, filtra pelo primeiro nome (e pelo nome completo se vierem pedidos demais) e compara a data de nascimento que aparece no cartão.
 - **Lab. Municipal:** pesquisa os últimos 30 dias, digita o primeiro nome na "Pesquisa refinada", abre o laudo pela impressora e compara a data de nascimento mostrada no topo do laudo antes de salvar. O PDF é pego por onde o site mandar (dentro da janela, aba nova, botão de imprimir/baixar da janela ou da linha). Se o site só mostrar o laudo escrito na janela, sem PDF, o programa salva a impressão dessa janela.
+
+A pasta fica só com os laudos dos **3 pedidos mais recentes**: quando sai pedido novo, o laudo do pedido mais antigo sai da pasta (só depois que os 3 mais recentes já têm laudo salvo). A busca junta todas as páginas da lista do laboratório, e no Lab. Municipal pesquisa pelo nome completo e pelo primeiro nome.
 
 Os arquivos ficam como `LAB dd-mm-aaaa nº do pedido.pdf` (no Lab. Municipal o número é o do atendimento, tipo `MA-2026-...`).
 
