@@ -10,7 +10,7 @@ Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO
 
 ## Instalar pelo instalador (.exe), o jeito mais fácil
 
-1. Baixe o instalador: https://github.com/Mathsellas/programa-enfermaria/releases/latest/download/Instalar-Programa-Enfermaria.exe
+1. Baixe o instalador: https://github.com/Mathsellas/programa-enfermaria/raw/main/instalador/Instalar-Programa-Enfermaria.exe
 2. Dê dois cliques nele. Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações > Executar assim mesmo** (o programa não tem certificado pago de assinatura).
 3. Clique em **Instalar**. Uma janela preta mostra o andamento (Python, bibliotecas e navegador, uns 200 MB, de 5 a 10 minutos). Não feche essa janela.
 4. No fim, clique em **Concluir**. O atalho **Enfermaria UPA** fica na área de trabalho e no menu Iniciar.
