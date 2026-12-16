@@ -8,7 +8,16 @@ Para cada paciente **PENDENTE** do censo (sem PSIQ e sem os que estão com "-"),
 
 Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO` (ou na pasta que você escolher em **Mudar pasta**; ela nunca pode ficar na nuvem).
 
-## Instalar (uma vez só, ou de novo quando vier versão nova)
+## Instalar pelo instalador (.exe), o jeito mais fácil
+
+1. Baixe o instalador: https://github.com/Mathsellas/programa-enfermaria/releases/latest/download/Instalar-Programa-Enfermaria.exe
+2. Dê dois cliques nele. Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações > Executar assim mesmo** (o programa não tem certificado pago de assinatura).
+3. Clique em **Instalar**. Uma janela preta mostra o andamento (Python, bibliotecas e navegador, uns 200 MB, de 5 a 10 minutos). Não feche essa janela.
+4. No fim, clique em **Concluir**. O atalho **Enfermaria UPA** fica na área de trabalho e no menu Iniciar.
+
+Não precisa de senha de administrador: o programa fica em `%LOCALAPPDATA%\Programa Enfermaria`. Para remover, use **Configurações > Aplicativos > Programa Enfermaria > Desinstalar** (a pasta com os PDFs dos pacientes não é apagada; apague você mesmo se não precisar mais).
+
+## Instalar pelo .zip (outro jeito)
 
 1. Baixe `boletins-sisreg.zip`, clique com o botão direito > **Extrair tudo** e guarde a pasta onde quiser, por exemplo em Documentos. Se já tinha a versão antiga, pode apagar a pasta antiga.
 2. Dê dois cliques em **instalar.bat**.

@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.16.3",
- "novidades": "Correções da revisão: boletim devolvido não entra no pacote da CRUE; termo de uso vale também para os .bat; nada de paciente é gravado em pasta na nuvem; instalação depois da rodada não trava a janela.",
+ "versao": "2026.12.16.4",
+ "novidades": "Instalador .exe para os colegas (Instalar-Programa-Enfermaria.exe), explicado no LEIA-ME.",
  "pip": [
   "playwright",
   "keyring",
@@ -9,7 +9,7 @@
  ],
  "arquivos": {
   "Abrir Programa Enfermaria.bat": "00a3103d53b81db2d9da76bf248050b46c6bb1ef36ee63ef1abe5a0fa4151292",
-  "LEIA-ME.md": "9c748004e34544ea46b69ea2e488b29aeeebc65679f0c953e2ee28643688b923",
+  "LEIA-ME.md": "6d0fb4444756a2872cfb8311e9461b1905a62b7bd7465c510d40acc4c4c1836b",
   "TERMO-DE-USO.md": "7894056cdb59fc1d06f0fc06c64f97ba88591cf45b286868b1770591fd30a9d0",
   "app_enfermaria.py": "73e10f1cdbb8aadd84eebeaea78f39285480e7a5b68264db87ac3c5bae7b0a0b",
   "atualizador.py": "4997e37bc3a3859d91d6b1dd875ec548394eb62ceeae0e300ceec06b965288ba",
@@ -17,7 +17,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "b12b71c230f08ff44e1dfc715bf77a657e720281475539dd0471189ba71fc83b",
+  "programa_enfermaria.py": "febdce23b7c30848a3d7aa1e7fc314ec4b32f6b88fba579b329c47c84f1e7ec0",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }
