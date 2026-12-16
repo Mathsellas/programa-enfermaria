@@ -41,6 +41,10 @@ class ErroAtualizacao(Exception):
     pass
 
 
+class SemConexao(ErroAtualizacao):
+    """Sem internet (ou GitHub fora do ar): vale tentar de novo daqui a pouco."""
+
+
 # ---------------------------------------------------------------- versão
 def versao_de(texto):
     m = re.search(r'^VERSAO\s*=\s*"([\d.]+)"', texto, re.M)
@@ -126,9 +130,11 @@ def _baixar_arquivo(nome):
         if e.code == 404:
             raise ErroAtualizacao(f"não achei {nome} no repositório (nome do repositório certo? "
                                   "a chave tem acesso a ele?)")
+        if e.code >= 500:
+            raise SemConexao(f"o GitHub está fora do ar agora (erro {e.code})")
         raise ErroAtualizacao(f"o GitHub respondeu com erro {e.code}")
     except (urllib.error.URLError, OSError) as e:
-        raise ErroAtualizacao(f"sem conexão com o GitHub ({getattr(e, 'reason', e)})")
+        raise SemConexao(f"sem conexão com o GitHub ({getattr(e, 'reason', e)})")
 
 
 def procurar():

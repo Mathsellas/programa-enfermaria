@@ -11,7 +11,8 @@ O programa:
   - pega só STATUS = PENDENTE, ignora PSIQ e linhas sem número SISREG;
   - cria uma pasta por paciente em Documentos\\Pacientes UPA;
   - SISREG: salva o boletim atual como "NOME SOBRENOME SISREG.pdf"
-    (pula os DEVOLVIDOS, que precisam ser atualizados antes);
+    (DEVOLVIDO: uma vez por dia, como "NOME SOBRENOME DEVOLVIDO SISREG.pdf";
+    quando o boletim volta a PENDENTE/REENVIADA, o devolvido é apagado);
   - Labor Clínico: acha os 3 pedidos mais recentes do paciente; os de até
     5 dias são baixados sozinhos, os mais antigos ficam numa lista no fim
     para você escolher se baixa;
@@ -41,7 +42,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.12"              # sobe a cada atualização publicada
+VERSAO = "2026.12.16"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -2902,7 +2903,13 @@ def tarefa_boletim(sis, pac, pasta, reg, pastas, pasta_erros, n):
     """Boletim SISREG de um paciente (roda no navegador do SISREG). Devolve o resumo parcial."""
     rotulo = nome_curto(pac["nome"])
     res = {"boletins": 0, "boletins_antes": 0, "devolvidos": [], "falhas": [], "conferir": []}
-    if reg.get("boletim") == date.today().isoformat() and any(pasta.glob("*SISREG*.pdf")):
+    hoje = date.today().isoformat()
+    # boletim normal de hoje: não pesquisa de novo. DEVOLVIDO de hoje: pesquisa a cada
+    # execução para ver se já foi atualizado (aí o devolvido sai e entra o novo).
+    devolvido_hoje = (reg.get("boletim") == hoje and "DEVOLV" in (reg.get("boletim_situacao") or "")
+                      and any(pasta.glob("*DEVOLVIDO*SISREG*.pdf")))
+    if (reg.get("boletim") == hoje and not devolvido_hoje
+            and any(a for a in pasta.glob("*SISREG*.pdf") if "DEVOLVIDO" not in a.name)):
         res["boletins_antes"] += 1
         print("    boletim: já baixado hoje")
         return res
@@ -2917,20 +2924,32 @@ def tarefa_boletim(sis, pac, pasta, reg, pastas, pasta_erros, n):
             if situacao is None:
                 res["falhas"].append((rotulo, "boletim não encontrado no SISREG"))
                 print("    boletim: NÃO ENCONTRADO")
-            elif "DEVOLV" in situacao:
+            elif "DEVOLV" in situacao and devolvido_hoje:
                 res["devolvidos"].append(rotulo)
-                print("    boletim: DEVOLVIDO, atualize e rode de novo")
+                res["boletins_antes"] += 1
+                print("    boletim: DEVOLVIDO (já baixado hoje), atualize no SISREG")
             else:
-                confere = sis.salvar_boletim(linha, pasta / f"{rotulo} SISREG.pdf", pac["sisreg"])
+                devolvido = "DEVOLV" in situacao
+                era_devolvido = any(pasta.glob("*DEVOLVIDO*SISREG*.pdf"))
+                nome = f"{rotulo} DEVOLVIDO SISREG.pdf" if devolvido else f"{rotulo} SISREG.pdf"
+                # substitui qualquer *SISREG*.pdf da pasta: o devolvido some quando entra o novo
+                confere = sis.salvar_boletim(linha, pasta / nome, pac["sisreg"])
                 res["boletins"] += 1
                 with TRAVA_DADOS:
-                    reg["boletim"] = date.today().isoformat()
+                    reg["boletim"] = hoje
+                    reg["boletim_situacao"] = situacao
                 pastas.salvar()
-                if confere:
-                    print(f"    boletim: salvo ({situacao})")
+                if devolvido:
+                    res["devolvidos"].append(rotulo)
+                    print("    boletim: DEVOLVIDO, salvo como devolvido (atualize no SISREG)")
+                elif era_devolvido:
+                    print(f"    boletim: salvo ({situacao}); o devolvido foi apagado")
+                    novidade(rotulo, "boletim devolvido apagado, entrou o atualizado")
                 else:
+                    print(f"    boletim: salvo ({situacao})")
+                if not confere:
                     res["conferir"].append(rotulo)
-                    print(f"    boletim: salvo ({situacao}), mas o número SISREG não aparece no PDF: confira")
+                    print("    boletim: o número SISREG não aparece no PDF: confira")
             return res
         except Exception as e:
             if tentativa == 1:
@@ -3334,7 +3353,7 @@ def _executar(fazer_boletim, fazer_exames, texto_censo, perguntar, escolher, abr
         print(f"Boletins salvos: {resumo['boletins']}   Já baixados hoje: {resumo['boletins_antes']}"
               f"   Devolvidos: {len(resumo['devolvidos'])}")
         for r in resumo["devolvidos"]:
-            print(f"  DEVOLVIDO   {r}")
+            print(f"  DEVOLVIDO   {r} (salvo com DEVOLVIDO no nome; atualize no SISREG)")
         for r in resumo["conferir"]:
             print(f"  CONFERIR    {r} (número SISREG não aparece no boletim salvo)")
     if fazer_exames:

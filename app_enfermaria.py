@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
@@ -126,6 +127,8 @@ class App:
         self.automatico = automatico
         self.fila = queue.Queue()
         self.rodando = False
+        self.ja_rodou = False         # depois de uma rodada, a atualização não reabre a janela
+        self.versao_pendente = None   # versão nova achada no meio de uma rodada
         self.texto_censo = None
         sys.stdout = SaidaParaFila(self.fila)
         sys.stderr = SaidaParaFila(self.fila)
@@ -232,7 +235,8 @@ class App:
         else:
             self.ler_censo(silencioso=True)
         self.root.after(100, self.processar_fila)
-        # ao abrir: confere se há versão nova (a execução automática espera essa conferência)
+        # ao abrir: procura versão nova no GitHub e atualiza sozinho; sem internet, tenta de novo
+        # até conectar (a execução automática espera a primeira tentativa)
         threading.Thread(target=self.conferir_versao, daemon=True).start()
 
     # ------------------------------------------------------------ censo
@@ -443,6 +447,10 @@ class App:
 
     def terminar(self, resumo):
         self.rodando = False
+        self.ja_rodou = True
+        if self.versao_pendente:
+            manifesto, self.versao_pendente = self.versao_pendente, None
+            self.root.after(1000, lambda: self.instalar_sem_reabrir(manifesto))
         for b in self.botoes_trava():
             b.state(["!disabled"])
         self.barra.configure(value=self.barra["maximum"])
@@ -586,32 +594,76 @@ class App:
 
     # ------------------------------------------------------------ atualização
     def conferir_versao(self):
-        """Roda em segundo plano ao abrir. Sem configuração ou sem internet, não faz nada."""
-        manifesto = None
-        if atualizador.configurado():
+        """Roda em segundo plano ao abrir. Sem internet, tenta de novo de tempos em tempos
+        (30 s, 1 min, 2 min... até 5 min) enquanto o programa estiver aberto."""
+        if not atualizador.configurado():
+            self.fila.put(("versao", None))
+            return
+        espera, avisou = 30, False
+        while True:
             try:
                 manifesto = atualizador.procurar()
+                break
+            except atualizador.SemConexao:
+                if not avisou:
+                    avisou = True
+                    print("(Sem internet para procurar atualização. Tento de novo sozinho assim que conectar.)")
+                    if self.automatico:
+                        self.fila.put(("versao", None))  # não segura a rodada do meio-dia
+                time.sleep(espera)
+                espera = min(espera * 2, 300)
             except Exception as e:
                 print(f"(Não consegui procurar atualização: {e})")
+                manifesto = None
+                break
+        if avisou and self.automatico and not manifesto:
+            return  # a rodada já foi liberada lá em cima
         self.fila.put(("versao", manifesto))
 
     def oferecer_versao(self, manifesto):
-        if self.automatico:
+        """Resultado da procura ao abrir: atualiza sozinho, sem perguntar."""
+        if self.automatico and not self.rodando and not self.ja_rodou:
+            # rodada do meio-dia ainda não começou: atualiza e já roda na versão nova
             if manifesto:
                 try:
                     atualizador.baixar_e_aplicar(manifesto)
-                    atualizador.reiniciar(["--automatico"])  # roda o meio-dia já na versão nova
+                    atualizador.reiniciar(["--automatico"])
                 except Exception as e:
                     print(f"(Atualização automática falhou, sigo na versão atual: {e})")
             self.root.after(500, self.iniciar_automatico)
             return
-        if not manifesto or self.rodando:
+        if not manifesto:
             return
-        novidades = (manifesto.get("novidades") or "").strip()
-        if messagebox.askyesno("Atualização", f"Tem versão nova do programa ({manifesto['versao']})."
-                               + (f"\n\nO que mudou:\n{novidades}" if novidades else "")
-                               + "\n\nAtualizar agora? Leva poucos segundos e o programa abre de novo."):
-            self.aplicar_versao(lambda: atualizador.baixar_e_aplicar(manifesto))
+        if self.rodando:
+            self.versao_pendente = manifesto  # instala quando a rodada terminar
+            print(f"(Versão nova {manifesto['versao']} encontrada: instalo quando terminar esta rodada.)")
+            return
+        if self.ja_rodou:
+            self.instalar_sem_reabrir(manifesto)
+            return
+        if any(isinstance(w, tk.Toplevel) for w in self.root.winfo_children()):
+            self.root.after(5000, lambda: self.oferecer_versao(manifesto))  # espera fechar a janelinha
+            return
+        print(f"Atualizando o programa para a versão {manifesto['versao']}...")
+        self.lbl_status.configure(text=f"Atualizando para a versão {manifesto['versao']}...", foreground=COR_OK)
+        self.root.update()
+        try:
+            atualizador.baixar_e_aplicar(manifesto)
+        except Exception as e:
+            print(f"(Atualização automática falhou, sigo na versão atual: {e})")
+            self.lbl_status.configure(text="Pronto para começar.", foreground="")
+            return
+        atualizador.reiniciar()  # abre de novo já na versão nova
+
+    def instalar_sem_reabrir(self, manifesto):
+        """Depois de uma rodada: troca os arquivos sem fechar a janela (o registro continua à vista).
+        A versão nova vale na próxima vez que o programa abrir."""
+        try:
+            versao = atualizador.baixar_e_aplicar(manifesto)
+        except Exception as e:
+            print(f"(Atualização automática falhou, sigo na versão atual: {e})")
+            return
+        print(f"(Versão {versao} instalada. Ela vale na próxima vez que você abrir o programa.)")
 
     def aplicar_versao(self, acao):
         if self.rodando:

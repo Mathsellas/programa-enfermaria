@@ -2,7 +2,7 @@
 
 Para cada paciente **PENDENTE** do censo (sem PSIQ e sem os que estão com "-"), o programa:
 
-- salva o **boletim SISREG** atual como `NOME SOBRENOME SISREG.pdf` (os **DEVOLVIDOS** ele pula, porque precisam ser atualizados antes);
+- salva o **boletim SISREG** atual como `NOME SOBRENOME SISREG.pdf`. O boletim **DEVOLVIDO** também é baixado, uma vez por dia, como `NOME SOBRENOME DEVOLVIDO SISREG.pdf`; quando ele volta a PENDENTE ou REENVIADA, o devolvido é apagado e entra o atualizado;
 - busca no **Labor Clínico** e no **Lab. Municipal (ResultNET)** os **3 pedidos mais recentes** do paciente e salva cada laudo como `LAB dd-mm-aaaa nº do pedido.pdf`;
 - busca na **Tomografia ICDM (Tzion)** e no **DIS (Animati)** todos os exames de imagem **da última semana** que já têm laudo.
 
@@ -63,7 +63,7 @@ A lista junta todas as rodadas do dia (fica em `Pacientes UPA\_novidades.json`, 
 
 O programa lembra o que já fez (em `Pacientes UPA\_controle.json`):
 
-- **Boletim SISREG:** se o boletim do paciente já foi baixado hoje, ele nem pesquisa de novo. No dia seguinte baixa o atual e troca o de ontem. DEVOLVIDO e NÃO ENCONTRADO são pesquisados de novo a cada execução.
+- **Boletim SISREG:** se o boletim do paciente já foi baixado hoje, ele nem pesquisa de novo. No dia seguinte baixa o atual e troca o de ontem. O **DEVOLVIDO** é baixado uma vez por dia (com DEVOLVIDO no nome), mas é pesquisado a cada execução: assim que você atualizar no SISREG e ele sair de DEVOLVIDO, o arquivo devolvido é apagado e o boletim novo é salvo. NÃO ENCONTRADO é pesquisado de novo a cada execução.
 - **Laboratório:** ele procura a lista de pedidos (é o único jeito de ver se saiu pedido novo), mas **não baixa de novo** pedido que já baixou. A exceção é pedido com resultado parcial: no **Labor Clínico** ele lê, na tela do pedido, quantos exames estão "Liberado" e quantos "Aguardando"; no **Lab. Municipal**, o status "Resultados parciais". Quando sai exame novo, ele baixa a versão nova e troca a anterior. Enquanto nada muda, não baixa. No resumo aparece, por exemplo, "1 de 3 liberados".
 - **Exame com mais de 5 dias que você disse que não quer:** não pergunta de novo.
 - **Imagem:** exame já baixado não é baixado de novo. Os que estavam sem laudo são conferidos de novo.
@@ -116,7 +116,7 @@ As **imagens de erro** em `Pacientes UPA\_erros` com mais de **7 dias** também 
 As versões novas ficam num repositório **privado** no GitHub (só o código, nenhum dado de paciente).
 
 - **Configurar (uma vez):** na janela, **Atualizar programa > Configurar GitHub**. Coloque o repositório (`Mathsellas/programa-enfermaria`) e a **chave só de leitura** criada no GitHub. A chave fica no cofre de senhas do Windows. Clique em **Salvar e testar**.
-- **Depois disso:** toda vez que você abrir o programa, ele confere se há versão nova. Se houver, pergunta se pode atualizar, mostra o que mudou e abre de novo já atualizado. Também dá para conferir na hora em **Atualizar programa > Procurar versão nova**.
+- **Depois disso:** toda vez que você abrir o programa, ele procura versão nova no GitHub e **se atualiza sozinho**, sem perguntar: a janela fecha e abre de novo já na versão nova (a versão aparece no topo). Se estiver sem internet, ele tenta de novo sozinho de tempos em tempos e atualiza assim que conectar. Se a versão nova chegar no meio de uma rodada, ele espera a rodada terminar, instala e a versão nova vale na próxima vez que abrir (a janela não fecha, para você ler o resumo). Também dá para conferir na hora em **Atualizar programa > Procurar versão nova**.
 - **Execução do meio-dia:** se houver versão nova, ela se atualiza sozinha antes de rodar.
 - **Sem internet ou sem GitHub:** **Atualizar programa > Usar arquivo .zip** e escolha o zip baixado.
 - Cada arquivo baixado é conferido antes da troca. Se algo vier incompleto, nada é trocado. A versão anterior fica guardada em `_versao_anterior`, na pasta do programa.
