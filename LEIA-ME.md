@@ -15,7 +15,7 @@ Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO
    - Se o computador não tiver Python, ele instala e pede para você fechar e abrir o `instalar.bat` de novo.
    - Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações > Executar assim mesmo**.
 3. Espere aparecer "Pronto!". Ele cria o atalho **Enfermaria UPA** na área de trabalho.
-4. Na primeira vez que abrir, o programa mostra o **termo de uso** (`TERMO-DE-USO.md`). Leia, marque "Li o termo de uso e concordo com ele" e clique em **Aceito**. Sem o aceite o programa não funciona, e a rodada automática do meio-dia também não roda. Cada usuário do Windows aceita uma vez; se o termo mudar, ele pede o aceite de novo. Dá para reler a qualquer hora no botão **Termo de uso**.
+4. Na primeira vez que abrir, o programa mostra o **termo de uso** (`TERMO-DE-USO.md`). Leia, marque "Li o termo de uso e concordo com ele" e clique em **Aceito**. Sem o aceite o programa não funciona: nem a janela, nem a rodada automática do meio-dia, nem os arquivos .bat (o .bat mostra o termo e pede para digitar ACEITO). Cada usuário do Windows aceita uma vez; se o termo mudar, ele pede o aceite de novo. Dá para reler a qualquer hora no botão **Termo de uso**.
 5. Na primeira rodada, ele pede o **seu** usuário e a **sua** senha de cada sistema (SISREG, laboratórios e clínicas de imagem). Cada pessoa usa o próprio acesso.
 
 ## Usar (todo dia)
@@ -74,6 +74,8 @@ O programa lembra o que já fez (em `Pacientes UPA\_controle.json`):
 Nunca fica arquivo repetido: cada pasta tem **um só boletim SISREG** e cada exame tem um arquivo só. A troca só acontece depois que o arquivo novo chegou inteiro. Se um PDF estiver aberto em outro programa, o programa avisa para fechar e rodar de novo.
 
 ## Pacote da atualização diária (CRUE)
+
+Paciente com boletim **DEVOLVIDO** não ganha pacote (e o pacote de outro dia é apagado), para não mandar boletim devolvido à CRUE. O pacote volta quando o boletim for atualizado no SISREG.
 
 Para cada paciente com o **boletim de hoje** baixado, ele monta um PDF único `NOME SOBRENOME ATUALIZACAO dd-mm-aaaa.pdf` na pasta do paciente, com:
 

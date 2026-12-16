@@ -35,37 +35,8 @@ NOME_TAREFA = "Enfermaria UPA meio-dia"
 HORA_AUTOMATICA = "12:00"
 
 
-# ---------------------------------------------------------------- termo de uso
-ARQ_TERMO = Path(__file__).resolve().parent / "TERMO-DE-USO.md"
-# o aceite é de cada usuário do Windows (fica na pasta dele, não na pasta do programa)
-ARQ_ACEITE = Path(os.environ.get("APPDATA") or Path.home()) / "Programa Enfermaria" / "termo_aceito.json"
-
-
-def texto_termo():
-    try:
-        return ARQ_TERMO.read_text(encoding="utf-8")
-    except OSError:
-        return ("# Termo de uso do Programa Enfermaria\n\nVersão 1\n\nO arquivo TERMO-DE-USO.md não foi "
-                "encontrado na pasta do programa. Baixe o programa de novo antes de usar.")
-
-
-def versao_termo(texto=None):
-    m = re.search(r"Vers[ãa]o\s+(\d+)", texto or texto_termo())
-    return m.group(1) if m else "1"
-
-
-def termo_aceito():
-    try:
-        dados = json.loads(ARQ_ACEITE.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    return str(dados.get("versao")) == versao_termo()
-
-
-def guardar_aceite():
-    ARQ_ACEITE.parent.mkdir(parents=True, exist_ok=True)
-    ARQ_ACEITE.write_text(json.dumps({"versao": versao_termo(), "aceito_em": datetime.now().isoformat(
-        timespec="seconds")}), encoding="utf-8")
+# ---------------------------------------------------------------- termo de uso (fica no programa_enfermaria)
+texto_termo, termo_aceito, guardar_aceite = prog.texto_termo, prog.termo_aceito, prog.guardar_aceite
 
 
 # ---------------------------------------------------------------- horário automático
@@ -280,7 +251,7 @@ class App:
             root.after(400, self.checar_nuvem)
         if automatico:
             root.iconify()  # fica só na barra de tarefas, sem atrapalhar
-        else:
+        elif termo_aceito() and not prog.nuvem_da_pasta(prog.PASTA_BASE):
             self.ler_censo(silencioso=True)
         self.root.after(100, self.processar_fila)
         # ao abrir: procura versão nova no GitHub e atualiza sozinho; sem internet, tenta de novo
@@ -465,6 +436,8 @@ class App:
                     self.lbl_status.configure(text=f"Andamento: {k} de {total} (último: {texto})")
                 elif tipo == "versao":
                     self.oferecer_versao(item[1])
+                elif tipo == "instalado":
+                    self.fim_instalacao()
         except queue.Empty:
             pass
         self.root.after(100, self.processar_fila)
@@ -582,7 +555,10 @@ class App:
             for b in self.botoes_trava():
                 b.state(["!disabled"])
             self.lbl_status.configure(text="Pronto para começar.", foreground="")
-            self.root.after(200, self.checar_nuvem)
+            if prog.nuvem_da_pasta(prog.PASTA_BASE):
+                self.root.after(200, self.checar_nuvem)
+            else:
+                self.ler_censo(silencioso=True)
 
         marcado = tk.BooleanVar(value=False)
         bt_aceito = ttk.Button(linha, text="Aceito", style="Principal.TButton", command=aceitar)
@@ -599,7 +575,7 @@ class App:
         self.lbl_pasta.configure(text=f"Mudar pasta · {prog.PASTA_BASE}")
 
     def botoes_baixar(self):
-        return (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_um)
+        return (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_um, self.bt_ler)
 
     def checar_nuvem(self):
         """A pasta dos pacientes não pode ir para a nuvem: bloqueia os downloads até mudar."""
@@ -644,9 +620,10 @@ class App:
             self.root.configure(cursor="")
             janela.destroy()
             self.mostrar_pasta()
-            for b in self.botoes_baixar():
-                b.state(["!disabled"])
-            self.lbl_status.configure(text="Pronto para começar.", foreground="")
+            if termo_aceito():   # sem o aceite os botões continuam travados
+                for b in self.botoes_trava():
+                    b.state(["!disabled"])
+                self.lbl_status.configure(text="Pronto para começar.", foreground="")
             texto = f"Pronto. Os PDFs agora ficam em:\n{prog.PASTA_BASE}"
             if sobrou:
                 texto += ("\n\nNão consegui apagar alguns arquivos da pasta antiga (estavam abertos?). "
@@ -843,13 +820,33 @@ class App:
 
     def instalar_sem_reabrir(self, manifesto):
         """Depois de uma rodada: troca os arquivos sem fechar a janela (o registro continua à vista).
-        A versão nova vale na próxima vez que o programa abrir."""
-        try:
-            versao = atualizador.baixar_e_aplicar(manifesto)
-        except Exception as e:
-            print(f"(Atualização automática falhou, sigo na versão atual: {e})")
+        A versão nova vale na próxima vez que o programa abrir. Nunca durante uma rodada:
+        os botões ficam travados enquanto instala, em segundo plano."""
+        if self.rodando:
+            self.versao_pendente = manifesto
             return
-        print(f"(Versão {versao} instalada. Ela vale na próxima vez que você abrir o programa.)")
+        self.rodando = True
+        for b in self.botoes_trava():
+            b.state(["disabled"])
+        self.lbl_status.configure(text=f"Instalando a versão {manifesto['versao']}...", foreground="")
+
+        def instalar():
+            try:
+                versao = atualizador.baixar_e_aplicar(manifesto)
+                print(f"(Versão {versao} instalada. Ela vale na próxima vez que você abrir o programa.)")
+            except Exception as e:
+                print(f"(Atualização automática falhou, sigo na versão atual: {e})")
+            self.fila.put(("instalado", None))
+
+        threading.Thread(target=instalar, daemon=True).start()
+
+    def fim_instalacao(self):
+        self.rodando = False
+        if termo_aceito():
+            for b in self.botoes_trava():
+                b.state(["!disabled"])
+        self.lbl_status.configure(text="Pronto para começar.", foreground="")
+        self.checar_nuvem()
 
     def aplicar_versao(self, acao):
         if self.rodando:

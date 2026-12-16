@@ -42,7 +42,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.16.2"              # sobe a cada atualização publicada
+VERSAO = "2026.12.16.3"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -179,6 +179,49 @@ def nome_curto(nome):
 
 
 # ============================================================ PASTAS
+# ============================================================ TERMO DE USO
+ARQ_TERMO = Path(__file__).resolve().parent / "TERMO-DE-USO.md"
+# o aceite é de cada usuário do Windows (fica na pasta dele, não na pasta do programa)
+ARQ_ACEITE = ARQ_CONFIG_USUARIO.parent / "termo_aceito.json"
+
+
+def texto_termo():
+    try:
+        return ARQ_TERMO.read_text(encoding="utf-8")
+    except OSError:
+        return ("# Termo de uso do Programa Enfermaria\n\nVersão 1\n\nO arquivo TERMO-DE-USO.md não foi "
+                "encontrado na pasta do programa. Baixe o programa de novo antes de usar.")
+
+
+def versao_termo(texto=None):
+    m = re.search(r"Vers[ãa]o\s+(\d+)", texto or texto_termo())
+    return m.group(1) if m else "1"
+
+
+def termo_aceito():
+    try:
+        dados = json.loads(ARQ_ACEITE.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return str(dados.get("versao")) == versao_termo()
+
+
+def guardar_aceite():
+    ARQ_ACEITE.parent.mkdir(parents=True, exist_ok=True)
+    ARQ_ACEITE.write_text(json.dumps({"versao": versao_termo(), "aceito_em": datetime.now().isoformat(
+        timespec="seconds")}), encoding="utf-8")
+
+
+def aceitar_termo_no_console():
+    """Para os .bat: mostra o termo e pede o aceite digitado. Devolve True se aceitou."""
+    print(texto_termo().replace("**", ""))
+    print("\nPara usar o programa, digite ACEITO e aperte Enter (qualquer outra coisa fecha).")
+    if input("> ").strip().upper() != "ACEITO":
+        return False
+    guardar_aceite()
+    return True
+
+
 # ============================================================ PASTA FORA DA NUVEM (LGPD)
 NUVENS = (("onedrive", "OneDrive"), ("google drive", "Google Drive"), ("googledrive", "Google Drive"),
           ("meu drive", "Google Drive"), ("my drive", "Google Drive"), ("dropbox", "Dropbox"),
@@ -2816,7 +2859,16 @@ def montar_pacote(pasta, rotulo, reg):
     Só monta se o boletim de hoje já foi baixado. Devolve True se montou."""
     if reg.get("boletim") != date.today().isoformat():
         return False
-    boletins = sorted(pasta.glob("*SISREG*.pdf"))
+    if "DEVOLV" in (reg.get("boletim_situacao") or ""):
+        # boletim devolvido não vai para a CRUE (atualize no SISREG primeiro);
+        # o pacote de outro dia também sai, para não ser enviado por engano
+        for velho in pasta.glob("* ATUALIZACAO *.pdf"):
+            try:
+                velho.unlink()
+            except OSError:
+                pass
+        return False
+    boletins = sorted(a for a in pasta.glob("*SISREG*.pdf") if "DEVOLVIDO" not in a.name)
     if not boletins:
         return False
     try:
@@ -2939,6 +2991,8 @@ ARQ_CENSO = "_censo.json"
 def guardar_censo(pacientes):
     """Guarda (só neste computador, junto das pastas) o último censo lido, para a
     execução automática do meio-dia, quando ninguém copiou o censo."""
+    if nuvem_da_pasta(PASTA_BASE):
+        return   # pasta na nuvem: nada de paciente é gravado lá
     PASTA_BASE.mkdir(parents=True, exist_ok=True)
     dados = {"lido": datetime.now().isoformat(timespec="minutes"),
              "pacientes": [{"nome": p["nome"], "sisreg": p["sisreg"],
@@ -3013,6 +3067,9 @@ def main():
             servico, nome = SISTEMAS[int(r) - 1]
             obter_credenciais(servico, nome, trocar=True)
         print("Pronto.")
+        return
+    if not termo_aceito() and not aceitar_termo_no_console():
+        print("Termo não aceito: nada foi feito.")
         return
     executar("--so-exames" not in args, "--so-boletins" not in args)
 
@@ -3379,6 +3436,10 @@ def executar(fazer_boletim, fazer_exames, texto_censo=None, perguntar=None, esco
     no console são usados input() e getpass. automatico=True (meio-dia): não pergunta
     nada, usa só senhas guardadas e o último censo lido. so_sisreg: número SISREG (ou lista
     de números) dos pacientes escolhidos; roda só eles e não apaga pasta de ninguém. Devolve o resumo."""
+    if not termo_aceito():
+        print("BLOQUEADO: o termo de uso ainda não foi aceito neste usuário do Windows. "
+              "Abra o programa pelo atalho Enfermaria UPA e aceite o termo.")
+        return None
     nuvem = nuvem_da_pasta(PASTA_BASE)
     if nuvem:
         print(f"BLOQUEADO: a pasta dos pacientes ({PASTA_BASE}) é copiada para fora deste computador "
