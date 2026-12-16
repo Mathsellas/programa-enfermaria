@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.16",
- "novidades": "Boletim DEVOLVIDO agora é baixado uma vez por dia (com DEVOLVIDO no nome) e é apagado quando o boletim volta a PENDENTE/REENVIADA. O programa se atualiza sozinho ao abrir, e tenta de novo até ter internet.",
+ "versao": "2026.12.16.1",
+ "novidades": "Termo de uso: aparece na primeira vez que o programa abre e precisa do aceite. Atualização automática funciona também para quem recebeu o programa (sem chave, quando o repositório for público).",
  "pip": [
   "playwright",
   "keyring",
@@ -9,14 +9,15 @@
  ],
  "arquivos": {
   "Abrir Programa Enfermaria.bat": "00a3103d53b81db2d9da76bf248050b46c6bb1ef36ee63ef1abe5a0fa4151292",
-  "LEIA-ME.md": "3f33278e069ac2538c4a1ae9d52f709c1dcbf0cdf35cd441420a61b80e315fad",
-  "app_enfermaria.py": "a543903625fc16c28de283f785fd80040b0fc22c2f1ed0c05d7a8a9906aad668",
-  "atualizador.py": "4be283dfa98ee474e47de35a20a4c2a2c7db1f61e4fa54936a2696c8acfa5ac2",
+  "LEIA-ME.md": "6bb61a81269442085a5d3c34b64beb76c252bce53d00989a7d059bd8ef2b35d3",
+  "TERMO-DE-USO.md": "7894056cdb59fc1d06f0fc06c64f97ba88591cf45b286868b1770591fd30a9d0",
+  "app_enfermaria.py": "b37daca5c5049eacbc6055b7ca91c6baf6b67f803022cd7d4107d705cc036a1f",
+  "atualizador.py": "4997e37bc3a3859d91d6b1dd875ec548394eb62ceeae0e300ceec06b965288ba",
   "baixar-boletins.bat": "06ceb27a262428a71e742d6b616cf009eae13e664562ce3b8bf1aefacd16d1cf",
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "4982eb3e2f09a845c4603fa47bd7101728379ddca11dcd10133d2c1a794939ec",
+  "programa_enfermaria.py": "cdfab1d7dfbe15b1c36347626a9d112e25a50dc22a37948730129a79ffd32475",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

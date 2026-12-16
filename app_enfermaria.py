@@ -8,6 +8,7 @@ esta janela só mostra os botões, o andamento e pede senha/escolhas quando prec
 """
 
 import base64
+import json
 import os
 import queue
 import re
@@ -32,6 +33,39 @@ COR_AVISO = "#B35C00"
 COR_ERRO = "#C0262D"
 NOME_TAREFA = "Enfermaria UPA meio-dia"
 HORA_AUTOMATICA = "12:00"
+
+
+# ---------------------------------------------------------------- termo de uso
+ARQ_TERMO = Path(__file__).resolve().parent / "TERMO-DE-USO.md"
+# o aceite é de cada usuário do Windows (fica na pasta dele, não na pasta do programa)
+ARQ_ACEITE = Path(os.environ.get("APPDATA") or Path.home()) / "Programa Enfermaria" / "termo_aceito.json"
+
+
+def texto_termo():
+    try:
+        return ARQ_TERMO.read_text(encoding="utf-8")
+    except OSError:
+        return ("# Termo de uso do Programa Enfermaria\n\nVersão 1\n\nO arquivo TERMO-DE-USO.md não foi "
+                "encontrado na pasta do programa. Baixe o programa de novo antes de usar.")
+
+
+def versao_termo(texto=None):
+    m = re.search(r"Vers[ãa]o\s+(\d+)", texto or texto_termo())
+    return m.group(1) if m else "1"
+
+
+def termo_aceito():
+    try:
+        dados = json.loads(ARQ_ACEITE.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return str(dados.get("versao")) == versao_termo()
+
+
+def guardar_aceite():
+    ARQ_ACEITE.parent.mkdir(parents=True, exist_ok=True)
+    ARQ_ACEITE.write_text(json.dumps({"versao": versao_termo(), "aceito_em": datetime.now().isoformat(
+        timespec="seconds")}), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- horário automático
@@ -161,6 +195,10 @@ class App:
         topo.pack(fill="x")
         tk.Label(topo, text=f"versão {prog.VERSAO}", bg=COR_TOPO, fg="#CFE3E8",
                  font=("Segoe UI", 9)).place(relx=1.0, x=-18, y=14, anchor="ne")
+        link_termo = tk.Label(topo, text="Termo de uso", bg=COR_TOPO, fg="#FFFFFF", cursor="hand2",
+                              font=("Segoe UI", 9, "underline"))
+        link_termo.place(relx=1.0, x=-18, y=36, anchor="ne")
+        link_termo.bind("<Button-1>", lambda e: self.mostrar_termo(pedir_aceite=False))
         tk.Label(topo, text="Enfermaria UPA", bg=COR_TOPO, fg=COR_TOPO_TEXTO,
                  font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=18, pady=(12, 0))
         tk.Label(topo, text="Boletins SISREG, laboratório e exames de imagem de cada paciente pendente",
@@ -230,6 +268,11 @@ class App:
         corpo.rowconfigure(6, weight=1)
 
         root.protocol("WM_DELETE_WINDOW", self.fechar)
+        if not automatico and not termo_aceito():
+            for b in self.botoes_trava():
+                b.state(["disabled"])
+            self.lbl_status.configure(text="Leia e aceite o termo de uso para começar.", foreground=COR_AVISO)
+            root.after(300, lambda: self.mostrar_termo(pedir_aceite=True))
         if automatico:
             root.iconify()  # fica só na barra de tarefas, sem atrapalhar
         else:
@@ -489,6 +532,61 @@ class App:
         janela.withdraw()
         janela.after(0, lambda: self.centralizar(janela))
         return janela
+
+    def mostrar_termo(self, pedir_aceite):
+        """Termo de uso. Na primeira vez (ou quando o termo muda) só libera o programa depois do aceite."""
+        janela = self.dialogo_base("Termo de uso")
+        janela.resizable(True, True)
+        quadro = ttk.Frame(janela, padding=(18, 14, 18, 8))
+        quadro.pack(fill="both", expand=True)
+        caixa = tk.Text(quadro, wrap="word", width=86, height=22, font=("Segoe UI", 10), bg="#FFFFFF",
+                        relief="solid", borderwidth=1, padx=12, pady=10)
+        rolagem = ttk.Scrollbar(quadro, command=caixa.yview)
+        caixa.configure(yscrollcommand=rolagem.set)
+        caixa.pack(side="left", fill="both", expand=True)
+        rolagem.pack(side="right", fill="y")
+        caixa.tag_configure("titulo", font=("Segoe UI", 13, "bold"), spacing1=4, spacing3=6)
+        caixa.tag_configure("secao", font=("Segoe UI", 11, "bold"), spacing1=10, spacing3=4)
+        for linha in texto_termo().splitlines():
+            tag = ()
+            if linha.startswith("## "):
+                linha, tag = linha[3:], ("secao",)
+            elif linha.startswith("# "):
+                linha, tag = linha[2:], ("titulo",)
+            caixa.insert("end", linha.replace("**", "") + "\n", tag)
+        caixa.configure(state="disabled")
+
+        linha = ttk.Frame(janela, padding=(18, 4, 18, 14))
+        linha.pack(fill="x")
+        if not pedir_aceite:
+            ttk.Button(linha, text="Fechar", command=janela.destroy).pack(side="right")
+            return
+
+        def recusar():
+            janela.destroy()
+            self.root.destroy()
+            os._exit(0)
+
+        def aceitar():
+            try:
+                guardar_aceite()
+            except OSError as e:
+                messagebox.showerror("Termo de uso", f"Não consegui guardar o aceite:\n\n{e}", parent=janela)
+                return
+            janela.destroy()
+            for b in self.botoes_trava():
+                b.state(["!disabled"])
+            self.lbl_status.configure(text="Pronto para começar.", foreground="")
+
+        marcado = tk.BooleanVar(value=False)
+        bt_aceito = ttk.Button(linha, text="Aceito", style="Principal.TButton", command=aceitar)
+        bt_aceito.state(["disabled"])
+        ttk.Checkbutton(linha, text="Li o termo de uso e concordo com ele", variable=marcado,
+                        command=lambda: bt_aceito.state(["!disabled" if marcado.get() else "disabled"])).pack(
+            side="left")
+        bt_aceito.pack(side="right")
+        ttk.Button(linha, text="Não aceito (fechar)", command=recusar).pack(side="right", padx=8)
+        janela.protocol("WM_DELETE_WINDOW", recusar)
 
     def centralizar(self, janela):
         """Mostra o diálogo no meio da janela principal."""
@@ -798,7 +896,12 @@ def main():
         root.tk.call("tk", "scaling", root.winfo_fpixels("1i") / 72)
     except tk.TclError:
         pass
-    App(root, automatico="--automatico" in sys.argv)
+    automatico = "--automatico" in sys.argv
+    if automatico and not termo_aceito():  # a rodada do meio-dia não roda sem o aceite
+        avisar_windows("Enfermaria UPA", "A rodada automática não rodou: abra o programa e aceite o termo de uso.")
+        root.destroy()
+        return
+    App(root, automatico=automatico)
     root.mainloop()
 
 

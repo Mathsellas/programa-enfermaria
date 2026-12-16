@@ -15,6 +15,8 @@ Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO
    - Se o computador não tiver Python, ele instala e pede para você fechar e abrir o `instalar.bat` de novo.
    - Se o Windows mostrar "O Windows protegeu o computador", clique em **Mais informações > Executar assim mesmo**.
 3. Espere aparecer "Pronto!". Ele cria o atalho **Enfermaria UPA** na área de trabalho.
+4. Na primeira vez que abrir, o programa mostra o **termo de uso** (`TERMO-DE-USO.md`). Leia, marque "Li o termo de uso e concordo com ele" e clique em **Aceito**. Sem o aceite o programa não funciona, e a rodada automática do meio-dia também não roda. Cada usuário do Windows aceita uma vez; se o termo mudar, ele pede o aceite de novo. Dá para reler a qualquer hora no botão **Termo de uso**.
+5. Na primeira rodada, ele pede o **seu** usuário e a **sua** senha de cada sistema (SISREG, laboratórios e clínicas de imagem). Cada pessoa usa o próprio acesso.
 
 ## Usar (todo dia)
 
@@ -113,10 +115,10 @@ As **imagens de erro** em `Pacientes UPA\_erros` com mais de **7 dias** também 
 
 ## Atualizar o programa (sem baixar tudo de novo)
 
-As versões novas ficam num repositório **privado** no GitHub (só o código, nenhum dado de paciente).
+As versões novas ficam no repositório `Mathsellas/programa-enfermaria` do GitHub (só o código, nenhum dado de paciente). Quem recebe o programa não precisa configurar nada: ele já procura as versões novas lá.
 
-- **Configurar (uma vez):** na janela, **Atualizar programa > Configurar GitHub**. Coloque o repositório (`Mathsellas/programa-enfermaria`) e a **chave só de leitura** criada no GitHub. A chave fica no cofre de senhas do Windows. Clique em **Salvar e testar**.
-- **Depois disso:** toda vez que você abrir o programa, ele procura versão nova no GitHub e **se atualiza sozinho**, sem perguntar: a janela fecha e abre de novo já na versão nova (a versão aparece no topo). Se estiver sem internet, ele tenta de novo sozinho de tempos em tempos e atualiza assim que conectar. Se a versão nova chegar no meio de uma rodada, ele espera a rodada terminar, instala e a versão nova vale na próxima vez que abrir (a janela não fecha, para você ler o resumo). Também dá para conferir na hora em **Atualizar programa > Procurar versão nova**.
+- **Repositório público:** funciona sem chave. **Repositório privado:** só atualiza sozinho quem tiver a chave só de leitura (**Atualizar programa > Configurar GitHub**); os outros atualizam pelo arquivo .zip.
+- **Toda vez que você abrir o programa**, ele procura versão nova no GitHub e **se atualiza sozinho**, sem perguntar: a janela fecha e abre de novo já na versão nova (a versão aparece no topo). Se estiver sem internet, ele tenta de novo sozinho de tempos em tempos e atualiza assim que conectar. Se a versão nova chegar no meio de uma rodada, ele espera a rodada terminar, instala e a versão nova vale na próxima vez que abrir (a janela não fecha, para você ler o resumo). Também dá para conferir na hora em **Atualizar programa > Procurar versão nova**.
 - **Execução do meio-dia:** se houver versão nova, ela se atualiza sozinha antes de rodar.
 - **Sem internet ou sem GitHub:** **Atualizar programa > Usar arquivo .zip** e escolha o zip baixado.
 - Cada arquivo baixado é conferido antes da troca. Se algo vier incompleto, nada é trocado. A versão anterior fica guardada em `_versao_anterior`, na pasta do programa.

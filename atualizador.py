@@ -2,10 +2,11 @@
 """
 Atualização do programa da enfermaria sem baixar e reinstalar tudo.
 
-As versões novas ficam num repositório PRIVADO do GitHub (só código, nenhum dado de
-paciente). O programa lê o "versao.json" de lá com uma chave só de leitura, guardada
-no cofre de senhas do Windows, e, se houver versão nova, baixa os arquivos, confere
-cada um pelo código de verificação (sha256) e troca.
+As versões novas ficam num repositório do GitHub (só código, nenhum dado de paciente).
+Repositório público: funciona sem chave nenhuma. Repositório privado: precisa de uma chave
+só de leitura, guardada no cofre de senhas do Windows. O programa lê o "versao.json" de lá
+e, se houver versão nova, baixa os arquivos, confere cada um pelo código de verificação
+(sha256) e troca.
 
 Também dá para atualizar com um "atualizacao-*.zip" baixado (botão "Atualizar com arquivo").
 
@@ -30,8 +31,10 @@ from pathlib import Path
 PASTA_PROGRAMA = Path(__file__).resolve().parent
 ARQ_CONFIG = PASTA_PROGRAMA / "atualizacao.json"     # {"repo": "dono/nome", "ramo": "main"}
 API = os.environ.get("ENFERMARIA_API", "https://api.github.com")
+RAW = os.environ.get("ENFERMARIA_RAW", "https://raw.githubusercontent.com")   # repositório público, sem chave
 SERVICO_CHAVE = "enfermaria-github"                  # nome no Gerenciador de Credenciais
 TEMPO_REDE = 15
+REPO_PADRAO = {"repo": "Mathsellas/programa-enfermaria", "ramo": "main"}   # sem atualizacao.json
 PERMITIDOS = re.compile(r"^[\w\- ]+\.(py|bat|md)$", re.I)
 OBRIGATORIO = "programa_enfermaria.py"
 BIBLIOTECAS = ["playwright", "keyring", "send2trash", "pypdf"]   # só instala as que faltarem
@@ -70,6 +73,8 @@ def mais_nova(versao):
 def ler_config():
     try:
         dados = json.loads(ARQ_CONFIG.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        dados = REPO_PADRAO   # quem recebeu o programa já busca as versões no repositório oficial
     except Exception:
         return None
     repo = str(dados.get("repo", "")).strip().strip("/")
@@ -87,7 +92,7 @@ def ler_chave():
 
 
 def configurado():
-    return bool(ler_config() and ler_chave())
+    return bool(ler_config())   # a chave só é necessária se o repositório for privado
 
 
 def configurar(repo, chave, ramo="main"):
@@ -110,23 +115,34 @@ def configurar(repo, chave, ramo="main"):
 def _baixar_arquivo(nome):
     """Conteúdo de um arquivo do repositório privado (API de conteúdo do GitHub)."""
     cfg, chave = ler_config(), ler_chave()
-    if not cfg or not chave:
-        raise ErroAtualizacao("atualização não configurada (repositório e chave)")
-    url = (f"{API}/repos/{cfg['repo']}/contents/{urllib.parse.quote(nome)}"
-           f"?ref={urllib.parse.quote(cfg['ramo'])}")
-    pedido = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {chave}",
+    if not cfg:
+        raise ErroAtualizacao("atualização não configurada (repositório)")
+    if chave:
+        url = (f"{API}/repos/{cfg['repo']}/contents/{urllib.parse.quote(nome)}"
+               f"?ref={urllib.parse.quote(cfg['ramo'])}")
+    else:  # público: endereço direto do arquivo, sem o limite de consultas da API
+        url = f"{RAW}/{cfg['repo']}/{urllib.parse.quote(cfg['ramo'])}/{urllib.parse.quote(nome)}"
+    cabecalho = {
         "Accept": "application/vnd.github.raw",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "programa-enfermaria",
-    })
+    }
+    if chave:
+        cabecalho["Authorization"] = f"Bearer {chave}"
+    pedido = urllib.request.Request(url, headers=cabecalho)
     try:
         with urllib.request.urlopen(pedido, timeout=TEMPO_REDE) as r:
             return r.read()
     except urllib.error.HTTPError as e:
+        if e.code in (403, 429) and not chave:
+            raise SemConexao("o GitHub limitou as consultas agora; tento de novo mais tarde")
         if e.code in (401, 403):
             raise ErroAtualizacao("o GitHub recusou a chave (venceu ou foi apagada?). "
                                   "Crie outra e coloque em Atualizar programa > Configurar GitHub.")
+        if e.code == 404 and not chave:
+            raise ErroAtualizacao("o repositório de atualização não está aberto ao público. "
+                                  "Peça a quem te passou o programa o arquivo .zip da versão nova "
+                                  "(Atualizar programa > Usar arquivo .zip)")
         if e.code == 404:
             raise ErroAtualizacao(f"não achei {nome} no repositório (nome do repositório certo? "
                                   "a chave tem acesso a ele?)")
