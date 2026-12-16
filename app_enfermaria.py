@@ -215,7 +215,10 @@ class App:
         self.var_auto = tk.BooleanVar(value=tarefa_existe())
         ttk.Checkbutton(rodape, text=f"Rodar sozinho todo dia às {HORA_AUTOMATICA}",
                         variable=self.var_auto, command=self.mudar_horario).pack(side="left", padx=8)
-        ttk.Label(rodape, text=f"Pasta: {prog.PASTA_BASE}", foreground="#5B6670").pack(side="right")
+        self.lbl_pasta = ttk.Label(rodape, text="", foreground="#13627A", cursor="hand2")
+        self.lbl_pasta.pack(side="right")
+        self.lbl_pasta.bind("<Button-1>", lambda e: self.dialogo_pasta())
+        self.mostrar_pasta()
 
         corpo = ttk.Frame(root, padding=(18, 12, 18, 8))
         corpo.pack(fill="both", expand=True)
@@ -272,7 +275,9 @@ class App:
             for b in self.botoes_trava():
                 b.state(["disabled"])
             self.lbl_status.configure(text="Leia e aceite o termo de uso para começar.", foreground=COR_AVISO)
-            root.after(300, lambda: self.mostrar_termo(pedir_aceite=True))
+            root.after(300, lambda: self.mostrar_termo(pedir_aceite=True))  # depois do aceite, confere a pasta
+        elif not automatico:
+            root.after(400, self.checar_nuvem)
         if automatico:
             root.iconify()  # fica só na barra de tarefas, sem atrapalhar
         else:
@@ -577,6 +582,7 @@ class App:
             for b in self.botoes_trava():
                 b.state(["!disabled"])
             self.lbl_status.configure(text="Pronto para começar.", foreground="")
+            self.root.after(200, self.checar_nuvem)
 
         marcado = tk.BooleanVar(value=False)
         bt_aceito = ttk.Button(linha, text="Aceito", style="Principal.TButton", command=aceitar)
@@ -587,6 +593,88 @@ class App:
         bt_aceito.pack(side="right")
         ttk.Button(linha, text="Não aceito (fechar)", command=recusar).pack(side="right", padx=8)
         janela.protocol("WM_DELETE_WINDOW", recusar)
+
+    # ------------------------------------------------------------ pasta dos pacientes (fora da nuvem)
+    def mostrar_pasta(self):
+        self.lbl_pasta.configure(text=f"Mudar pasta · {prog.PASTA_BASE}")
+
+    def botoes_baixar(self):
+        return (self.bt_tudo, self.bt_bol, self.bt_ex, self.bt_um)
+
+    def checar_nuvem(self):
+        """A pasta dos pacientes não pode ir para a nuvem: bloqueia os downloads até mudar."""
+        nuvem = prog.nuvem_da_pasta(prog.PASTA_BASE)
+        if not nuvem:
+            return
+        for b in self.botoes_baixar():
+            b.state(["disabled"])
+        self.lbl_status.configure(text=f"Downloads bloqueados: a pasta dos pacientes está no {nuvem}. "
+                                       "Clique em Mudar pasta, no canto de baixo, para tirar da nuvem.",
+                                  foreground=COR_ERRO)
+        self.dialogo_pasta(nuvem)
+
+    def dialogo_pasta(self, nuvem=None):
+        if self.rodando:
+            messagebox.showinfo("Pasta dos pacientes", "Espere terminar o que está baixando.")
+            return
+        janela = self.dialogo_base("Pasta dos pacientes")
+        quadro = ttk.Frame(janela, padding=18)
+        quadro.pack(fill="both")
+        if nuvem:
+            ttk.Label(quadro, text=f"A pasta dos pacientes está no {nuvem}", style="Passo.TLabel",
+                      foreground=COR_ERRO).pack(anchor="w")
+            explica = (f"Os PDFs dos pacientes estão em:\n{prog.PASTA_BASE}\n\n"
+                       f"Essa pasta é copiada para fora deste computador ({nuvem}). Pela LGPD, os documentos "
+                       "dos pacientes devem ficar só aqui. Enquanto a pasta estiver na nuvem, o programa não baixa nada.")
+        else:
+            ttk.Label(quadro, text="Onde ficam os PDFs dos pacientes", style="Passo.TLabel").pack(anchor="w")
+            explica = (f"Pasta atual:\n{prog.PASTA_BASE}\n\nA pasta precisa ficar só neste computador "
+                       "(fora do OneDrive, Google Drive, Dropbox ou pasta de rede).")
+        ttk.Label(quadro, text=explica, wraplength=520, justify="left").pack(anchor="w", pady=(6, 12))
+
+        def mudar(destino):
+            try:
+                self.root.configure(cursor="watch")
+                self.root.update()
+                sobrou = prog.mudar_pasta_base(destino)
+            except Exception as e:
+                self.root.configure(cursor="")
+                messagebox.showerror("Pasta dos pacientes", str(e), parent=janela)
+                return
+            self.root.configure(cursor="")
+            janela.destroy()
+            self.mostrar_pasta()
+            for b in self.botoes_baixar():
+                b.state(["!disabled"])
+            self.lbl_status.configure(text="Pronto para começar.", foreground="")
+            texto = f"Pronto. Os PDFs agora ficam em:\n{prog.PASTA_BASE}"
+            if sobrou:
+                texto += ("\n\nNão consegui apagar alguns arquivos da pasta antiga (estavam abertos?). "
+                          "Apague a pasta antiga à mão.")
+            if nuvem in ("OneDrive", "Google Drive", "Dropbox", "iCloud", "Box", "MEGA"):
+                texto += (f"\n\nImportante: o {nuvem} guarda os arquivos apagados na lixeira dele, na internet, "
+                          "por algumas semanas. Entre no site do " + nuvem + " e esvazie a lixeira.")
+            messagebox.showinfo("Pasta dos pacientes", texto)
+
+        def escolher():
+            from tkinter import filedialog
+            caminho = filedialog.askdirectory(parent=janela, title="Escolha onde guardar a pasta Pacientes UPA",
+                                              initialdir=str(Path.home()))
+            if caminho:
+                mudar(Path(caminho) / "Pacientes UPA")
+
+        linha = ttk.Frame(quadro)
+        linha.pack(fill="x")
+        seguro = prog.PASTA_SEGURA
+        if prog.nuvem_da_pasta(seguro) or seguro.absolute() == prog.PASTA_BASE.absolute():
+            seguro = None
+        if seguro:
+            ttk.Label(quadro, text=f"Pasta segura sugerida (só neste computador):\n{seguro}", wraplength=520,
+                      justify="left").pack(anchor="w", pady=(0, 10), before=linha)
+            ttk.Button(linha, text="Mover para a pasta segura", style="Principal.TButton",
+                       command=lambda: mudar(seguro)).pack(side="left")
+        ttk.Button(linha, text="Escolher outra pasta...", command=escolher).pack(side="left", padx=8)
+        ttk.Button(linha, text="Agora não", command=janela.destroy).pack(side="right")
 
     def centralizar(self, janela):
         """Mostra o diálogo no meio da janela principal."""

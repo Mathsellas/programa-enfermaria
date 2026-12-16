@@ -6,7 +6,7 @@ Para cada paciente **PENDENTE** do censo (sem PSIQ e sem os que estão com "-"),
 - busca no **Labor Clínico** e no **Lab. Municipal (ResultNET)** os **3 pedidos mais recentes** do paciente e salva cada laudo como `LAB dd-mm-aaaa nº do pedido.pdf`;
 - busca na **Tomografia ICDM (Tzion)** e no **DIS (Animati)** todos os exames de imagem **da última semana** que já têm laudo.
 
-Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO`.
+Tudo fica numa **pasta por paciente** em `Documentos\Pacientes UPA\NOME COMPLETO` (ou na pasta que você escolher em **Mudar pasta**; ela nunca pode ficar na nuvem).
 
 ## Instalar (uma vez só, ou de novo quando vier versão nova)
 
@@ -112,6 +112,14 @@ Os arquivos ficam como `LAB dd-mm-aaaa nº do pedido.pdf` (no Lab. Municipal o n
 Quando um paciente está há **2 dias fora da lista de pendentes**, a pasta dele é **apagada de vez** (não vai para a Lixeira). Exemplo: visto pela última vez na segunda, a pasta é apagada na rodada de quarta. Se ele voltar para a lista, os documentos são baixados de novo. A contagem fica em `Pacientes UPA\_controle.json`.
 
 As **imagens de erro** em `Pacientes UPA\_erros` com mais de **7 dias** também são apagadas sozinhas.
+
+## Pasta dos pacientes fora da nuvem (LGPD)
+
+Os PDFs dos pacientes devem ficar **só neste computador**. Toda vez que abre, o programa confere se a pasta dos pacientes está dentro do **OneDrive, Google Drive, Dropbox, iCloud** ou numa **pasta de rede**. Se estiver, ele **não baixa nada** e oferece mover tudo para uma pasta segura (`C:\Users\seu-usuário\Pacientes UPA`, que o OneDrive não copia) ou para outra pasta que você escolher. A rodada do meio-dia e os arquivos .bat também se recusam a rodar nesse caso.
+
+- Para mudar a pasta a qualquer hora, clique em **Mudar pasta**, no canto de baixo da janela.
+- Depois de tirar a pasta do OneDrive (ou de outro serviço), entre no site dele e **esvazie a lixeira**: os arquivos apagados ficam lá por algumas semanas.
+- O programa não consegue ver backups que copiam o disco inteiro. Se o computador tiver um, combine com a TI.
 
 ## Atualizar o programa (sem baixar tudo de novo)
 

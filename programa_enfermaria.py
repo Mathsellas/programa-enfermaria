@@ -42,15 +42,35 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.16.1"              # sobe a cada atualização publicada
+VERSAO = "2026.12.16.2"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
 TC1_URL = os.environ.get("TC1_URL", "https://icdm.asl.med.br:8081/web/")
 IMG2_URL = os.environ.get("IMG2_URL", "https://pacs.clinicadis.com.br/login")
 DIAS_IMAGENS = 7                  # tomografia/USG/RM: tudo da última semana
-PASTA_BASE = Path(os.environ.get(
-    "PACIENTES_PASTA", Path.home() / "Documents" / "Pacientes UPA"))
+# configuração de cada usuário do Windows (não vai junto quando a pasta do programa é copiada)
+ARQ_CONFIG_USUARIO = Path(os.environ.get("APPDATA") or Path.home()) / "Programa Enfermaria" / "config.json"
+# fora de Documentos/Área de trabalho/Imagens: o backup de pastas do OneDrive não pega
+PASTA_SEGURA = Path.home() / "Pacientes UPA"
+
+
+def ler_config_usuario():
+    try:
+        dados = json.loads(ARQ_CONFIG_USUARIO.read_text(encoding="utf-8"))
+        return dados if isinstance(dados, dict) else {}
+    except Exception:
+        return {}
+
+
+def _pasta_inicial():
+    if os.environ.get("PACIENTES_PASTA"):
+        return Path(os.environ["PACIENTES_PASTA"])
+    escolhida = ler_config_usuario().get("pasta_pacientes")
+    return Path(escolhida) if escolhida else Path.home() / "Documents" / "Pacientes UPA"
+
+
+PASTA_BASE = _pasta_inicial()
 TEMPO_LIMITE_MS = 45_000          # SISREG costuma ser lento
 DIAS_AUTOMATICO = 5               # exame com até 5 dias: baixa sozinho
 QUANTOS_EXAMES = 3                # últimos 3 pedidos
@@ -159,6 +179,104 @@ def nome_curto(nome):
 
 
 # ============================================================ PASTAS
+# ============================================================ PASTA FORA DA NUVEM (LGPD)
+NUVENS = (("onedrive", "OneDrive"), ("google drive", "Google Drive"), ("googledrive", "Google Drive"),
+          ("meu drive", "Google Drive"), ("my drive", "Google Drive"), ("dropbox", "Dropbox"),
+          ("icloud", "iCloud"), ("box sync", "Box"), ("mega", "MEGA"))
+
+
+def _caminho_real(pasta):
+    """Caminho de verdade (segue atalhos de pasta/junções), mesmo que a pasta ainda não exista."""
+    pasta = Path(pasta).absolute()
+    existente, resto = pasta, []
+    while not existente.exists() and existente.parent != existente:
+        resto.insert(0, existente.name)
+        existente = existente.parent
+    try:
+        base = Path(os.path.realpath(existente))
+    except OSError:
+        base = existente
+    return base.joinpath(*resto)
+
+
+def nuvem_da_pasta(pasta):
+    """Nome do serviço de nuvem (ou 'pasta de rede') que copia esta pasta para fora do
+    computador, ou None se ela fica só aqui."""
+    real = _caminho_real(pasta)
+    for texto in (str(pasta), str(real)):
+        if texto.startswith("\\\\") or texto.startswith("//"):
+            return "pasta de rede"
+    if os.name == "nt" and real.drive:
+        try:
+            import ctypes
+            if ctypes.windll.kernel32.GetDriveTypeW(real.drive + "\\") == 4:  # unidade de rede mapeada
+                return "pasta de rede"
+        except Exception:
+            pass
+    for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        raiz = os.environ.get(var)
+        if raiz:
+            try:
+                real.relative_to(_caminho_real(raiz))
+                return "OneDrive"
+            except ValueError:
+                pass
+    for parte in real.parts:
+        baixa = sem_acento(parte).lower()
+        for chave, nome in NUVENS:
+            if chave == "mega":
+                if baixa in ("mega", "megasync"):
+                    return nome
+            elif chave in baixa:
+                return nome
+    return None
+
+
+def mudar_pasta_base(destino, mover=True):
+    """Passa a usar outra pasta para os pacientes. mover=True copia tudo da pasta atual para
+    lá e só depois apaga a antiga (se a cópia falhar, nada muda). Devolve a lista de itens
+    que não deu para apagar da pasta antiga."""
+    global PASTA_BASE
+    destino = Path(destino).absolute()
+    if nuvem_da_pasta(destino):
+        raise RuntimeError(f"essa pasta também vai para a nuvem ({nuvem_da_pasta(destino)}); escolha outra")
+    origem = PASTA_BASE.absolute()
+    if _caminho_real(origem) == _caminho_real(destino):
+        raise RuntimeError("é a mesma pasta de agora")
+    for a, b in ((origem, destino), (destino, origem)):
+        try:
+            _caminho_real(b).relative_to(_caminho_real(a))
+            raise RuntimeError("uma pasta não pode ficar dentro da outra; escolha outro lugar")
+        except ValueError:
+            pass
+    sobrou = []
+    with Trava():   # não muda no meio de uma execução (a do meio-dia, por exemplo)
+        if mover and origem.exists():
+            try:
+                shutil.copytree(origem, destino, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns(ARQ_TRAVA, "~*.tmp"))
+            except Exception as e:
+                raise RuntimeError(f"não consegui copiar para a pasta nova ({e}). Nada foi mudado; "
+                                   "feche os PDFs abertos e tente de novo")
+        destino.mkdir(parents=True, exist_ok=True)
+        cfg = ler_config_usuario()
+        cfg["pasta_pacientes"] = str(destino)
+        ARQ_CONFIG_USUARIO.parent.mkdir(parents=True, exist_ok=True)
+        ARQ_CONFIG_USUARIO.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+        if mover and origem.exists():
+            def anotar(funcao, caminho, erro):
+                if Path(caminho).name != ARQ_TRAVA:
+                    sobrou.append(Path(caminho).name)
+            shutil.rmtree(origem, onerror=anotar)
+        else:
+            try:
+                (origem / ARQ_TRAVA).unlink()
+            except OSError:
+                pass
+        PASTA_BASE = destino
+    return sobrou
+
+
 def substituir(pasta, padroes, novos, apagar_antigos=True):
     """Grava os arquivos novos ({nome: bytes}) no lugar das versões anteriores do MESMO
     exame (arquivos que batem com os padrões), para nunca ficar arquivo repetido.
@@ -3261,6 +3379,12 @@ def executar(fazer_boletim, fazer_exames, texto_censo=None, perguntar=None, esco
     no console são usados input() e getpass. automatico=True (meio-dia): não pergunta
     nada, usa só senhas guardadas e o último censo lido. so_sisreg: número SISREG (ou lista
     de números) dos pacientes escolhidos; roda só eles e não apaga pasta de ninguém. Devolve o resumo."""
+    nuvem = nuvem_da_pasta(PASTA_BASE)
+    if nuvem:
+        print(f"BLOQUEADO: a pasta dos pacientes ({PASTA_BASE}) é copiada para fora deste computador "
+              f"({nuvem}). Pela LGPD os PDFs dos pacientes ficam só aqui. Abra o programa pelo atalho "
+              "Enfermaria UPA e clique em Mudar pasta para tirar a pasta da nuvem.")
+        return None
     if automatico:
         perguntar = lambda sistema: None  # noqa: E731
         escolher = lambda itens: None  # noqa: E731
