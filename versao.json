@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.17",
- "novidades": "Tomografia ICDM: espera a tela do Tzion aparecer antes de marcar o filtro Semana (antes ficava no filtro do dia e não achava as tomografias). Sem a opção Semana, usa as datas do filtro.",
+ "versao": "2026.12.17.1",
+ "novidades": "Tomografia ICDM: o quadro agora diz por que não achou tomografia (quantas linhas a busca trouxe e por que não serviram) e grava um diagnóstico da lista sem dados de paciente. Também lê listas em formato de grade.",
  "pip": [
   "playwright",
   "keyring",
@@ -17,7 +17,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "bb6db61de5e05c3b7d9670dd57e1fd435f796ac47fa0ed5f07d5a9b8b482f4f2",
+  "programa_enfermaria.py": "da4253423222a82fedbfb58bc40566140b383782671efbc24bae62a00bae864c",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

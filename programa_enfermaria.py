@@ -42,7 +42,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.17"              # sobe a cada atualização publicada
+VERSAO = "2026.12.17.1"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -1956,9 +1956,15 @@ JS_LINHAS_TZION = r"""() => {
     };
     const linhas = [];
     document.querySelectorAll('[data-pwtc]').forEach(e => e.removeAttribute('data-pwtc'));
-    document.querySelectorAll('tbody tr').forEach((tr, k) => {
-        const tds = [...tr.children].filter(c => c.tagName === 'TD');
-        if (tds.length < 6 || tr.offsetParent === null) return;
+    // tabela comum; se não houver, grade "ui-grid" (linhas e células feitas de div)
+    let trs = [...document.querySelectorAll('tbody tr')].filter(tr => tr.offsetParent !== null);
+    const grade = !trs.length;
+    if (grade) trs = [...document.querySelectorAll('.ui-grid-row, [role=row]')]
+        .filter(r => r.offsetParent !== null && r.querySelector('.ui-grid-cell, [role=gridcell]'));
+    trs.forEach((tr, k) => {
+        const tds = grade ? [...tr.querySelectorAll('.ui-grid-cell, [role=gridcell]')]
+                          : [...tr.children].filter(c => c.tagName === 'TD');
+        if (tds.length < (grade ? 4 : 6)) return;
         const txt = tds.map(td => (td.getAttribute('title') || td.innerText || '').replace(/\s+/g, ' ').trim());
         const iData = txt.findIndex(t => /^\d{2}\/\d{2}\/\d{4}\s+\d{1,2}:\d{2}/.test(t));
         const iIdade = txt.findIndex(t => /^\d+\s*a/i.test(t));
@@ -1972,6 +1978,25 @@ JS_LINHAS_TZION = r"""() => {
         });
     });
     return linhas;
+}"""
+
+
+JS_FORMA_TZION = r"""() => {
+    const forma = t => { t = (t || '').replace(/\s+/g, ' ').trim(); if (!t) return 'vazio';
+        if (/^\d{2}\/\d{2}\/\d{4}/.test(t)) return 'data' + (/\d{1,2}:\d{2}/.test(t) ? '+hora' : '');
+        if (/^\d+\s*a/i.test(t)) return 'idade';
+        if (/^\d+$/.test(t)) return 'numero';
+        return 'texto'; };
+    const vis = e => e.offsetParent !== null;
+    const ths = [...document.querySelectorAll('thead th, .ui-grid-header-cell, [role=columnheader]')]
+        .filter(vis).map(e => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 20);
+    const trs = [...document.querySelectorAll('tbody tr')].filter(vis);
+    const grade = [...document.querySelectorAll('.ui-grid-row, [role=row]')].filter(vis);
+    const linhas = trs.length ? trs : grade;
+    const amostra = linhas.slice(0, 3).map(r => [...r.querySelectorAll(
+        trs.length ? ':scope > td' : '.ui-grid-cell, [role=gridcell]')]
+        .map(c => forma(c.getAttribute('title') || c.innerText)).join(' | '));
+    return {ths, trs: trs.length, grade: grade.length, amostra};
 }"""
 
 
@@ -2293,19 +2318,24 @@ class Tzion:
 
     def casar(self, pac, linhas):
         achados = []
+        motivos = self.motivos = {"linhas": len(linhas), "outro nome": 0, "idade diferente": 0,
+                                  "mais antigas": 0}
         for lin in linhas:
             m = re.search(r"(\d{2})/(\d{2})/(\d{4})\s+(\d{1,2}):(\d{2})", lin["quando"])
             if not m or not nome_bate(lin["nome"], pac["nome"], bool(pac.get("nasc"))):
+                motivos["outro nome"] += 1
                 continue
             quando = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
                               int(m.group(4)), int(m.group(5)))
             if quando.date() < date.today() - timedelta(days=DIAS_IMAGENS):
+                motivos["mais antigas"] += 1
                 continue   # mais velho que a última semana (o filtro do site pode mostrar mais)
             # homônimo: a idade da lista tem que bater com o nascimento do censo
             idade = lin["idade"]
             idade_ok = isinstance(idade, (int, float)) and idade == idade  # NaN = idade ilegível
             if pac.get("nasc") and idade_ok and \
                     min(abs(idade_em(pac["nasc"], d) - idade) for d in (quando.date(), date.today())) > 0:
+                motivos["idade diferente"] += 1
                 continue
             achados.append({"id": lin["id"] or quando.strftime("%H%M%S"), "quando": quando,
                             "laudado": lin["laudado"], "procedimento": lin["procedimento"]})
@@ -2315,14 +2345,38 @@ class Tzion:
         """Tomografias da última semana deste paciente. Busca pelo primeiro nome e,
         se não achar, olha a lista inteira da semana (cobre erro no primeiro nome)."""
         termo = sem_acento(pac["nome"]).split()[0]
+        self.resumo = None
         achados = self.casar(pac, self.buscar(termo))
         termo_usado = termo
+        primeira = dict(self.motivos)
         if not achados and pac.get("nasc"):  # lista inteira só com nascimento para conferir
             achados = self.casar(pac, self.buscar(""))
             termo_usado = ""
         for a in achados:
             a["termo"] = termo_usado
+        if not achados:
+            partes = [f"{v} {k}" for k, v in primeira.items() if k != "linhas" and v]
+            self.resumo = (f"nenhuma tomografia da última semana (a busca pelo nome trouxe "
+                           f"{primeira['linhas']} linha(s)" + (": " + ", ".join(partes) if partes else "")
+                           + f"; a lista da semana tem {self.motivos['linhas']})")
+            if not primeira["linhas"] and not self.motivos["linhas"]:
+                self.diagnostico_lista()
         return achados
+
+    def diagnostico_lista(self):
+        """Busca sem nenhuma linha lida: grava (uma vez) como a lista está montada, sem dados de paciente."""
+        if getattr(self, "diag_lista", False):
+            return
+        self.diag_lista = True
+        try:
+            f = self.page.evaluate(JS_FORMA_TZION)
+            extra = ("a busca não trouxe nenhuma linha que o programa saiba ler\n"
+                     f"linhas de tabela à vista: {f['trs']}; linhas de grade: {f['grade']}\n"
+                     f"colunas: {' | '.join(f['ths']) or '(nenhuma)'}\n"
+                     + "\n".join(f"forma da linha {k + 1}: {a}" for k, a in enumerate(f["amostra"])))
+        except Exception as e:
+            extra = f"a busca não trouxe nenhuma linha ({str(e)[:100]})"
+        diagnostico_tela(getattr(self, "pasta_erros", None), "Tzion lista", self.page, extra=extra)
 
     def arquivo(self, ex):
         return f"TC {ex['quando']:%d-%m-%Y} {ex['id']}.pdf"
@@ -2334,7 +2388,7 @@ class Tzion:
                 (not l["id"] and ex["quando"].strftime("%d/%m/%Y %H:%M") in l["quando"])]
         if not alvo:
             raise RuntimeError("exame não apareceu na lista")
-        linha = p.locator(f"tr[data-pwtc='{alvo[0]['k']}']")
+        linha = p.locator(f"[data-pwtc='{alvo[0]['k']}']")
         impressora = linha.locator("[title*='mprim' i], [data-original-title*='mprim' i], "
                                    "[title*='print' i], .fa-print, [class*='print' i]")
         if not impressora.count():
@@ -2860,6 +2914,8 @@ def etapa_imagens(fontes, pac, pasta):
             res["falhas"].append((rotulo, f"imagem ({fonte.nome}): {msg}"))
             print(f"    imagem ({fonte.nome}): FALHOU na busca ({msg})")
             continue
+        if not exames:
+            print(f"    imagem ({fonte.nome}): " + (getattr(fonte, "resumo", None) or "nenhum exame da última semana"))
         for ex in exames:
             quando = f"{ex.get('tipo', 'TC')} de {ex['quando']:%d/%m %H:%M} ({fonte.nome})"
             if ex["laudado"] is False:
