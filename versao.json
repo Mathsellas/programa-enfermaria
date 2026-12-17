@@ -1,6 +1,6 @@
 {
- "versao": "2026.12.16.4",
- "novidades": "Instalador .exe para os colegas (Instalar-Programa-Enfermaria.exe), explicado no LEIA-ME.",
+ "versao": "2026.12.17",
+ "novidades": "Tomografia ICDM: espera a tela do Tzion aparecer antes de marcar o filtro Semana (antes ficava no filtro do dia e não achava as tomografias). Sem a opção Semana, usa as datas do filtro.",
  "pip": [
   "playwright",
   "keyring",
@@ -17,7 +17,7 @@
   "baixar-exames.bat": "3e29f9512f3534b21dc3d9bb045aef33d073c840bfc21530636a0a5e21b98ce1",
   "baixar-tudo.bat": "89c1175fd3f3e9671934787982ff7fe41940149218a78406af05b4e03d2a648f",
   "instalar.bat": "c36fae691d877526798c4db3f1a9c0009ad035b0f840b2eae576bad4730f8d1f",
-  "programa_enfermaria.py": "febdce23b7c30848a3d7aa1e7fc314ec4b32f6b88fba579b329c47c84f1e7ec0",
+  "programa_enfermaria.py": "bb6db61de5e05c3b7d9670dd57e1fd435f796ac47fa0ed5f07d5a9b8b482f4f2",
   "trocar-senha.bat": "0a1827c8a6042a3120173e3f5e6f88ff39df46c5be27b04a2a34d4ab02371e72"
  }
 }

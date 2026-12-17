@@ -42,7 +42,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 # ---------------------------------------------------------------- CONFIGURAÇÃO
-VERSAO = "2026.12.16.4"              # sobe a cada atualização publicada
+VERSAO = "2026.12.17"              # sobe a cada atualização publicada
 SISREG_URL = os.environ.get("SISREG_URL", "https://sisregiii.saude.gov.br/")
 LAB1_URL = os.environ.get("LAB1_URL", "https://www.laborclinicomt.uniexames.com.br/logins/login")
 LAB2_URL = os.environ.get("LAB2_URL", "https://ligasistemas.com.br/labsorriso/")
@@ -2123,10 +2123,16 @@ class Tzion:
         if self.na_tela_de_login():
             self.login()
         self.campo_nome().first.wait_for(timeout=TEMPO_LIMITE_MS)
+        self.esperar_tela_aparecer()
         if not self.semana_ok:
-            if not self.escolher_semana():
+            if self.escolher_semana():
+                pass
+            elif self.periodo_por_datas():
+                print("    imagem (Tomografia ICDM): sem a opção Semana; marquei os últimos "
+                      f"{DIAS_IMAGENS} dias nas datas do filtro")
+            else:
                 print("    imagem (Tomografia ICDM): não consegui marcar Semana, sigo com o filtro do site")
-                self.diagnostico_busca("não achei a opção Semana")
+                self.diagnostico_busca("não achei a opção Semana nem as datas do filtro")
             for sel in p.locator("select").all():
                 try:
                     nums = [t.strip() for t in sel.locator("option").all_inner_texts() if t.strip().isdigit()]
@@ -2157,6 +2163,44 @@ class Tzion:
             pass
         p.wait_for_timeout(1500)
         return p.evaluate(JS_LINHAS_TZION)
+
+    def esperar_tela_aparecer(self):
+        """A tela principal do Tzion entra transparente e aparece aos poucos (enquanto carrega).
+        Antes disso nenhum filtro dá para clicar: espera o campo do nome ficar de fato visível."""
+        campo = self.campo_nome().first
+        for _ in range(60):   # até 30 s
+            if self.a_vista(campo):
+                self.page.wait_for_timeout(500)   # termina de aparecer
+                return True
+            self.page.wait_for_timeout(500)
+        return False
+
+    def periodo_por_datas(self):
+        """Sem a opção Semana: põe a data inicial do filtro (campo com dd/mm/aaaa) em hoje - 7 dias."""
+        p = self.page
+        campos = p.locator("input[type=text]")
+        datas = []
+        for k in range(min(campos.count(), 40)):
+            c = campos.nth(k)
+            try:
+                if self.a_vista(c) and re.fullmatch(r"\s*\d{2}/\d{2}/\d{4}\s*", c.input_value(timeout=1000) or ""):
+                    datas.append(c)
+            except Exception:
+                continue
+        if not datas:
+            return False
+        inicio = (date.today() - timedelta(days=DIAS_IMAGENS)).strftime("%d/%m/%Y")
+        fim = date.today().strftime("%d/%m/%Y")
+        try:
+            for campo, valor in zip(datas[:2], (inicio, fim)):
+                campo.click(timeout=3000)
+                campo.fill(valor)
+                campo.evaluate("e => { e.dispatchEvent(new Event('input', {bubbles: true}));"
+                               " e.dispatchEvent(new Event('change', {bubbles: true})); e.blur(); }")
+                p.keyboard.press("Escape")   # fecha o calendário que abre ao clicar
+            return datas[0].input_value(timeout=1000).strip() == inicio
+        except Exception:
+            return False
 
     def a_vista(self, alvo):
         try:
@@ -2255,6 +2299,8 @@ class Tzion:
                 continue
             quando = datetime(int(m.group(3)), int(m.group(2)), int(m.group(1)),
                               int(m.group(4)), int(m.group(5)))
+            if quando.date() < date.today() - timedelta(days=DIAS_IMAGENS):
+                continue   # mais velho que a última semana (o filtro do site pode mostrar mais)
             # homônimo: a idade da lista tem que bater com o nascimento do censo
             idade = lin["idade"]
             idade_ok = isinstance(idade, (int, float)) and idade == idade  # NaN = idade ilegível
